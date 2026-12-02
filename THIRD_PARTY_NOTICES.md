@@ -60,10 +60,7 @@ are in [`licenses/`](licenses/).
 | Software | License | License file |
 |---|---|---|
 | [Python](https://www.python.org/) 3.12 | PSF License | [`licenses/Python-PSF.txt`](licenses/Python-PSF.txt) |
-| [Tcl/Tk](https://www.tcl-lang.org/) (used by tkinter) | Tcl/Tk License (BSD-style) | [`licenses/Tcl-Tk.txt`](licenses/Tcl-Tk.txt) |
-| [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) | MIT | [`licenses/python-packages/customtkinter.txt`](licenses/python-packages/customtkinter.txt) |
-| [darkdetect](https://github.com/albertosottile/darkdetect) | BSD-3-Clause | [`licenses/python-packages/darkdetect.txt`](licenses/python-packages/darkdetect.txt) |
-| [packaging](https://github.com/pypa/packaging) | Apache-2.0 or BSD-2-Clause | [`licenses/python-packages/packaging.txt`](licenses/python-packages/packaging.txt) |
+| [Qt for Python](https://doc.qt.io/qtforpython/) (PySide6-Essentials, shiboken6) with [Qt 6](https://www.qt.io/) | LGPL-3.0 (also offered under GPL-2.0, GPL-3.0 and a commercial license) | [`licenses/python-packages/pyside6.txt`](licenses/python-packages/pyside6.txt), [`licenses/LGPL-3.0.txt`](licenses/LGPL-3.0.txt), [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt) |
 | [Pillow](https://python-pillow.org/) | MIT-CMU | [`licenses/python-packages/pillow.txt`](licenses/python-packages/pillow.txt) |
 | [psutil](https://github.com/giampaolo/psutil) | BSD-3-Clause | [`licenses/python-packages/psutil.txt`](licenses/python-packages/psutil.txt) |
 | [pythonnet](https://github.com/pythonnet/pythonnet) | MIT | [`licenses/python-packages/pythonnet.txt`](licenses/python-packages/pythonnet.txt) |
@@ -75,3 +72,10 @@ are in [`licenses/`](licenses/).
 
 `requirements.txt` does not pin versions. When a dependency is added or its license changes,
 update this file and `licenses/`.
+
+### Qt for Python and Qt
+The interface is built on Qt Widgets through PySide6. PySide6, shiboken6 and the Qt libraries
+inside the PySide6 wheel are used under the GNU Lesser General Public License version 3, as
+unmodified DLLs from the wheels on PyPI. Where their source code is, the third-party code Qt
+itself contains, and how the app is run or rebuilt with another build of them is in
+[`licenses/python-packages/pyside6.txt`](licenses/python-packages/pyside6.txt).

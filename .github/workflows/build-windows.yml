@@ -26,7 +26,19 @@ jobs:
 
       - name: Import check
         shell: cmd
-        run: .venv\Scripts\python -c "import eventlog, orchestrator, report_gen, telemetry, ui; print('imports ok')"
+        run: .venv\Scripts\python -c "import eventlog, orchestrator, report_gen, routines, sysinfo, telemetry, ui, ui_dialogs, ui_theme, ui_widgets; print('imports ok')"
+
+      # The interface tests build the windows without showing them (Qt's offscreen platform).
+      - name: Unit tests
+        shell: cmd
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv\Scripts\python -m unittest discover -s tests -t . -v
+
+      # Windows' own answer, not a sample: every logical processor belongs to exactly one core.
+      - name: Processor cores
+        shell: cmd
+        run: .venv\Scripts\python -c "from sysinfo import _system_cpu_sets, cpu_cores, fastest_core; import psutil; s = _system_cpu_sets(); print(s); assert s, 'GetSystemCpuSetInformation returned nothing'; c = cpu_cores(); print(c); print('fastest', fastest_core(c)); cpus = [x for core in c for x in core.cpus]; assert len(cpus) == len(set(cpus)) == psutil.cpu_count(), cpus"
 
       # The app polls this to notice a PawnIO driver installed while it runs; it must work
       # (not raise) on a machine without the driver, like this runner.

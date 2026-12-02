@@ -13,7 +13,8 @@ from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Tabl
 METHODOLOGY_TEXT = (
     "This system was stress-tested using enterprise-grade workloads. "
     "The CPU was tested with a mix of y-cruncher computations that verify their own results, covering "
-    "peak boost clocks, maximum heat and power, and load transitions. Memory and the memory controller "
+    "peak boost clocks, maximum heat and power, and load transitions, on all cores together and, where "
+    "the test duration allowed, on each core alone. Memory and the memory controller "
     "were tested with y-cruncher's large-working-set tests. The GPU was stressed with FurMark while an "
     "artifact scanner checked rendered frames for corruption; the video memory test fills the selected "
     "amount of VRAM under the same load. Storage was tested with sustained high-queue-depth random I/O, "
@@ -24,6 +25,10 @@ METHODOLOGY_TEXT = (
 EVENT_LOG_TEXT = (
     " Throughout every test, the Windows event log was monitored for uncorrected hardware errors (WHEA) "
     "and graphics driver resets."
+)
+CHOSEN_ROUTINES_TEXT = (
+    " Where the summary lists routines under a test, the operator chose them and their durations, and the "
+    "test ran those routines instead of the automatic mix."
 )
 
 
@@ -61,11 +66,17 @@ def build_stability_report(output_path: Path, settings: dict, summary: dict) -> 
     story.append(Spacer(1, 4 * mm))
 
     story.append(Paragraph("Test Pattern Summary", styles["Heading2"]))
-    rows = [["Test", "Duration", "Status"]]
+    rows: list[list] = [["Test", "Duration", "Status"]]
+    chosen_routines = False
     for row in summary["tests"]:
         duration_minutes = row.get("duration_minutes") or 0
+        name = row.get("label") or row.get("test_name", "")
+        if row.get("selected_routines"):
+            # The operator chose the routines of this phase: the certificate says which ones ran.
+            chosen_routines = True
+            name = Paragraph(f"{_escape(name)}<br/><font size=8>Routines: {_escape(str(row['selected_routines']))}</font>", styles["Normal"])
         rows.append([
-            row.get("label") or row.get("test_name", ""),
+            name,
             f"{duration_minutes} min" if duration_minutes else "-",
             row["status"],
         ])
@@ -94,6 +105,8 @@ def build_stability_report(output_path: Path, settings: dict, summary: dict) -> 
 
     story.append(Paragraph("Methodology", styles["Heading2"]))
     methodology = METHODOLOGY_TEXT + (EVENT_LOG_TEXT if summary.get("event_log_monitored") else "")
+    if chosen_routines:
+        methodology += CHOSEN_ROUTINES_TEXT
     story.append(Paragraph(methodology, styles["BodyText"]))
     story.append(Spacer(1, 4 * mm))
 

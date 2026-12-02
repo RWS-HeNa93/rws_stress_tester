@@ -46,34 +46,30 @@ echo       Done.
 echo.
 
 :: ------------------------------------------------------------------
-:: 3. Locate customtkinter package directory (needed for theme data)
+:: 3. Check that the interface library is installed
 :: ------------------------------------------------------------------
-echo [2/5] Locating customtkinter package...
-
-:: Write a small helper script and capture its output via temp file
->"%PROJECT_DIR%_ctk_find.py" echo import customtkinter, os; print(os.path.dirname(customtkinter.__file__))
-"%VENV_PYTHON%" "%PROJECT_DIR%_ctk_find.py" >"%PROJECT_DIR%_ctk_path.txt" 2>&1
-set /p CTK_PATH=<"%PROJECT_DIR%_ctk_path.txt"
-del /q "%PROJECT_DIR%_ctk_find.py" 2>nul
-del /q "%PROJECT_DIR%_ctk_path.txt" 2>nul
-
-if not defined CTK_PATH (
-    echo [ERROR] Could not locate customtkinter package.
+echo [2/5] Checking for PySide6 (Qt for Python)...
+"%VENV_PYTHON%" -c "import PySide6.QtWidgets" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] PySide6 is not installed in .venv. Run:
+    echo           .venv\Scripts\pip install -r requirements.txt
     pause
     exit /b 1
 )
-echo       Found: %CTK_PATH%
+echo       Done.
 echo.
 
 :: ------------------------------------------------------------------
 :: 4. Run PyInstaller
 :: ------------------------------------------------------------------
+:: PyInstaller's own hooks pack Qt for the modules the app imports (QtCore, QtGui, QtWidgets)
+:: with the Windows platform plugin; nothing has to be added by hand.
 echo [3/5] Running PyInstaller...
 echo       This may take a minute or two.
 echo.
 
 cd /d "%PROJECT_DIR%"
-"%VENV_PYTHON%" -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --name "RWS_StressTester" --add-data "%CTK_PATH%;customtkinter/" --hidden-import "customtkinter" --hidden-import "psutil" --hidden-import "reportlab" --hidden-import "reportlab.lib" --hidden-import "reportlab.platypus" --hidden-import "reportlab.graphics" --hidden-import "pythonnet" --hidden-import "clr" --hidden-import "clr_loader" --collect-all "pythonnet" --collect-all "clr_loader" --distpath dist --workpath build --specpath . main.py
+"%VENV_PYTHON%" -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin --name "RWS_StressTester" --hidden-import "psutil" --hidden-import "reportlab" --hidden-import "reportlab.lib" --hidden-import "reportlab.platypus" --hidden-import "reportlab.graphics" --hidden-import "pythonnet" --hidden-import "clr" --hidden-import "clr_loader" --collect-all "pythonnet" --collect-all "clr_loader" --distpath dist --workpath build --specpath . main.py
 
 if errorlevel 1 (
     echo.
@@ -132,15 +128,11 @@ if exist "%PACKAGE_DIR%\Engines" (
     del /Q "%PACKAGE_DIR%\Engines\LibreHardwareMonitor\LibreHardwareMonitor.config" >nul 2>&1
 )
 
-:: Copy default config files
-if exist "%PROJECT_DIR%settings.json" (
-    echo       Copying settings.json...
-    copy /Y "%PROJECT_DIR%settings.json" "%PACKAGE_DIR%\settings.json" >nul
-)
-if exist "%PROJECT_DIR%presets.json" (
-    echo       Copying presets.json...
-    copy /Y "%PROJECT_DIR%presets.json" "%PACKAGE_DIR%\presets.json" >nul
-)
+:: Empty defaults; the app fills them in. The ones in the project folder hold this
+:: machine's sensor assignments and presets, so they are not copied.
+echo       Writing empty settings.json and presets.json...
+>"%PACKAGE_DIR%\settings.json" echo {}
+>"%PACKAGE_DIR%\presets.json" echo {}
 if exist "%PROJECT_DIR%README_DIST.txt" (
     echo       Copying packaged README...
     copy /Y "%PROJECT_DIR%README_DIST.txt" "%PACKAGE_DIR%\README.txt" >nul

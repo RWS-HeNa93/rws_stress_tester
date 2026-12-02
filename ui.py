@@ -1,24 +1,38 @@
+"""The app's window (Qt Widgets, PySide6): the setup screen, the dashboard, and what ties them to
+the orchestrator. The look is in ui_theme, the widgets in ui_widgets, the other windows in ui_dialogs."""
+
 from __future__ import annotations
 
 import ctypes
 import math
 import os
-import re
 import queue
+import signal
 import subprocess
 import sys
-import tkinter as tk
-import tkinter.font as tkfont
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import customtkinter as ctk
 import psutil
-from PIL import Image, ImageDraw, ImageOps
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, Qt, QTimer
+from PySide6.QtGui import QCloseEvent, QMouseEvent, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPlainTextEdit,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
+import ui_theme as theme
 from orchestrator import (
-    describe_exit_code,
     EVENT_ABORTED,
     EVENT_ALERT,
     EVENT_FINISHED,
@@ -34,103 +48,64 @@ from orchestrator import (
     RAM_SAFETY_MARGIN_GB,
     RAM_SAFETY_MARGIN_MIN_GB,
     RAM_TEST_MIN_GB,
-    STDERR_PREFIX,
     StressOrchestrator,
-    WARNING_NOTE_PREFIX,
     VRAM_HEADROOM_GB,
-    detect_vram_gb,
-    is_error_line,
     ram_test_size_gb,
     recommended_vram_test_gb,
 )
-from telemetry import CPU_TEMP_LIMIT_C, GPU_TEMP_LIMIT_C, TELEMETRY_CATEGORIES, TELEMETRY_CATEGORY_MAP, auto_assign_sensors
+from routines import (
+    CORE_CYCLE,
+    ROUTINES,
+    SINGLE_CORE,
+    Routine,
+    CORE_SLICE_MIN_SECONDS,
+    RoutineSelection,
+    automatic_plan,
+    check_selection,
+    core_cycle_min_minutes,
+    core_cycle_slices,
+    default_custom_minutes,
+    format_core_list,
+)
+from sysinfo import cpu_cores, detect_vram_gb, fastest_core, storage_locations
+from telemetry import TELEMETRY_CATEGORIES, TELEMETRY_CATEGORY_MAP, auto_assign_sensors
+from ui_dialogs import (
+    SENSOR_READING_UNITS,
+    UNASSIGNED_SENSOR_OPTION,
+    AppFilePickerDialog,
+    AppInputDialog,
+    AppMessageDialog,
+    LogViewerModal,
+    TelemetrySettingsWindow,
+    ThermalSettingsWindow,
+)
+from ui_theme import DEFAULT_THEME, THEME_LABELS, apply_theme, current_theme, display_case, heading_tone
+from ui_widgets import (
+    CheckBox,
+    ClickableFrame,
+    MeterBar,
+    OptionMenu,
+    Panel,
+    SegmentedButton,
+    ToggleSwitch,
+    Var,
+    after,
+    alive,
+    build_button,
+    build_divider,
+    build_elided_label,
+    build_entry,
+    build_label,
+    build_pill,
+    build_scroll_area,
+    clear_layout,
+    format_duration,
+    restyle,
+    set_tone,
+)
 
-ctk.set_appearance_mode("dark")
-ctk.set_default_color_theme("dark-blue")
+__all__ = ["LogViewerModal", "StressTesterApp", "run"]
 
-# Two skins over the same layouts, chosen on the setup screen and saved in settings.json.
-# Surfaces get lighter as they nest; ACCENT is the one highlight colour.
-THEMES: dict[str, dict[str, Any]] = {
-    # Phosphor-green terminal: green-black surfaces, green text, monospace, uppercase titles.
-    "retro": {
-        "BG": "#020805",
-        "PANEL": "#05110a",
-        "CARD": "#0a1b10",
-        "CARD_HOVER": "#102716",
-        "FIELD": "#030b06",
-        "CONSOLE": "#010603",
-        "BORDER": "#123321",
-        "BORDER_STRONG": "#1e5534",
-        "TEXT": "#b9ffcf",
-        "TEXT_MUTED": "#6ccc88",
-        "TEXT_FAINT": "#3c7a50",
-        "ACCENT": "#3dff7f",
-        "ACCENT_HOVER": "#8dffb3",
-        "ACCENT_BG": "#0b3018",
-        "ON_ACCENT": "#012109",
-        "DANGER": "#ff5f5f",
-        "DANGER_BG": "#2a0a0b",
-        "DANGER_HOVER_BG": "#3d1214",
-        "DANGER_BORDER": "#6e2626",
-        "WARNING": "#ffc95c",
-        "WARNING_BG": "#2a2109",
-        "RADIUS": 4,
-        "RADIUS_LARGE": 6,
-        "UI_FONT_FAMILIES": ("Consolas", "Cascadia Mono", "DejaVu Sans Mono"),
-        "UI_SEMIBOLD_FAMILIES": (),
-        "TERMINAL_STYLE": True,
-    },
-    # Neutral dark greys with a green accent, Segoe UI.
-    "modern": {
-        "BG": "#0b0e0d",
-        "PANEL": "#121614",
-        "CARD": "#181d1b",
-        "CARD_HOVER": "#1e2522",
-        "FIELD": "#0e1210",
-        "CONSOLE": "#090c0b",
-        "BORDER": "#232b27",
-        "BORDER_STRONG": "#334039",
-        "TEXT": "#e7ece9",
-        "TEXT_MUTED": "#98a39d",
-        "TEXT_FAINT": "#5f6a64",
-        "ACCENT": "#3ddc84",
-        "ACCENT_HOVER": "#62e69c",
-        "ACCENT_BG": "#14291d",
-        "ON_ACCENT": "#06120b",
-        "DANGER": "#ff6b6b",
-        "DANGER_BG": "#2b1517",
-        "DANGER_HOVER_BG": "#3d1c1f",
-        "DANGER_BORDER": "#5a2a2e",
-        "WARNING": "#f2b84b",
-        "WARNING_BG": "#2b2412",
-        "RADIUS": 8,
-        "RADIUS_LARGE": 12,
-        "UI_FONT_FAMILIES": ("Segoe UI", "Inter", "Roboto", "DejaVu Sans"),
-        "UI_SEMIBOLD_FAMILIES": ("Segoe UI Semibold",),
-        "TERMINAL_STYLE": False,
-    },
-}
-DEFAULT_THEME = "retro"
-THEME_LABELS = {"retro": "Retro", "modern": "Modern"}
-CURRENT_THEME = DEFAULT_THEME
-(
-    BG, PANEL, CARD, CARD_HOVER, FIELD, CONSOLE, BORDER, BORDER_STRONG, TEXT, TEXT_MUTED, TEXT_FAINT,
-    ACCENT, ACCENT_HOVER, ACCENT_BG, ON_ACCENT, DANGER, DANGER_BG, DANGER_HOVER_BG, DANGER_BORDER,
-    WARNING, WARNING_BG, RADIUS, RADIUS_LARGE, UI_FONT_FAMILIES, UI_SEMIBOLD_FAMILIES, TERMINAL_STYLE,
-) = THEMES[DEFAULT_THEME].values()
-MONO_FONT_FAMILIES = ("Consolas", "Cascadia Mono", "DejaVu Sans Mono")
-
-
-def apply_theme(name: str) -> str:
-    """Switch the module's colour, font and style constants; widgets built afterwards use them."""
-    global CURRENT_THEME
-    CURRENT_THEME = name if name in THEMES else DEFAULT_THEME
-    globals().update(THEMES[CURRENT_THEME])
-    return CURRENT_THEME
-
-
-UNASSIGNED_SENSOR_OPTION = "Unassigned"
-SENSOR_READING_UNITS = {"Temperature": " °C", "Load": "%", "Power": " W", "Clock": " MHz"}
 # Live telemetry cards on the dashboard: device -> (title, ((reading, label, has a bar), ...)).
 # Clocks have no natural maximum, so they show the value only and come after the readings with bars.
 TELEMETRY_CARDS: dict[str, tuple[str, tuple[tuple[str, str, bool], ...]]] = {
@@ -150,1710 +125,648 @@ TELEMETRY_CARDS: dict[str, tuple[str, tuple[tuple[str, str, bool], ...]]] = {
     "ram": ("RAM", (("ram_load", "Total load", True),)),
     "storage": ("Storage", (("storage_load", "Activity", True),)),
 }
-SENSOR_WINDOW_DESCRIPTION = "Choose which LibreHardwareMonitor sensor feeds each reading. Temperatures drive the thermal kill switch."
-SENSOR_REVIEW_DESCRIPTION = (
-    "Check that each reading names the right device and shows a plausible live value, "
-    "change any that look wrong, then click Approve. Temperatures drive the thermal kill switch."
-)
 # How often the app looks for a PawnIO driver installed while it is running.
 PAWNIO_WATCH_INTERVAL_MS = 3000
+# How often the orchestrator's events are taken off its queue and shown.
+EVENT_PUMP_INTERVAL_MS = 100
 RESERVED_PRESET_NAME = "Custom"
-# Caps keep the Tk text widgets responsive during multi-hour runs with chatty engines.
+# Routines of the CPU and RAM phases: picked by the schedule, or chosen one by one.
+ROUTINES_AUTOMATIC = "auto"
+ROUTINES_CUSTOM = "custom"
+ROUTINE_MODE_LABELS = {ROUTINES_AUTOMATIC: "Automatic", ROUTINES_CUSTOM: "Custom"}
+AUTO_CORE_OPTION = "Auto"
+# Core cycling, "Per core": Auto divides the routine's time by the cores; a number of seconds is
+# the length of a core's turn (these are suggestions, any whole number from the minimum up can be typed).
+CORE_TURN_OPTIONS = (AUTO_CORE_OPTION, "10", "15", "20", "30", "60", "120")
+# Core cycling, "Cores": what its button says while every core is ticked.
+ALL_CORES_OPTION = "All"
+# The drop-down list of cores scrolls from this many cores on.
+CORE_CHECKLIST_VISIBLE_ROWS = 12
+# Caps keep the console responsive during multi-hour runs with chatty engines.
 CONSOLE_MAX_LINES = 5000
-LOG_VIEWER_MAX_LINES = 20000
 MAX_EVENTS_PER_DRAIN = 500
-IMAGE_RESAMPLING = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+RIGHT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
 
-_font_family_cache: dict[tuple[str, ...], str | None] = {}
 
+def ensure_application(ui_scaling: float = 0.0) -> QApplication:
+    """The Qt application, created on first use.
 
-def _first_installed(candidates: tuple[str, ...]) -> str | None:
-    if candidates not in _font_family_cache:
+    Qt follows Windows' display scaling by itself. `ui_scaling` (the setting), else RWS_UI_SCALE, is
+    a factor on top of that; a QT_SCALE_FACTOR the user set wins."""
+    app = QApplication.instance()
+    if isinstance(app, QApplication):
+        return app
+    scale = ui_scaling
+    if not scale:
         try:
-            installed = set(tkfont.families())
-        except tk.TclError:  # no Tk root yet
-            return None
-        _font_family_cache[candidates] = next((family for family in candidates if family in installed), None)
-    return _font_family_cache[candidates]
-
-
-def ui_font(size: int, weight: str = "normal") -> ctk.CTkFont:
-    """UI text font. weight: normal, semibold (falls back to bold) or bold."""
-    if weight == "semibold":
-        family = _first_installed(UI_SEMIBOLD_FAMILIES)
-        if family:
-            return ctk.CTkFont(family=family, size=size)
-        weight = "bold"
-    return ctk.CTkFont(family=_first_installed(UI_FONT_FAMILIES) or "TkDefaultFont", size=size, weight=weight)
-
-
-def mono_font(size: int, weight: str = "normal") -> ctk.CTkFont:
-    return ctk.CTkFont(family=_first_installed(MONO_FONT_FAMILIES) or "TkFixedFont", size=size, weight=weight)
-
-
-def build_entry(parent: Any, textvariable: Any, width: int = 120, justify: str = "center", mono: bool = False) -> ctk.CTkEntry:
-    return ctk.CTkEntry(
-        parent,
-        textvariable=textvariable,
-        width=width,
-        height=32,
-        corner_radius=RADIUS,
-        border_width=1,
-        border_color=BORDER_STRONG,
-        fg_color=FIELD,
-        text_color=TEXT,
-        font=mono_font(12) if mono else ui_font(13),
-        justify=justify,
-    )
-
-
-def build_option_menu(
-    parent: Any,
-    variable: Any,
-    values: list[str],
-    width: int = 150,
-    command: Any | None = None,
-) -> ctk.CTkOptionMenu:
-    return ctk.CTkOptionMenu(
-        parent,
-        variable=variable,
-        values=values,
-        width=width,
-        height=32,
-        command=command,
-        corner_radius=RADIUS,
-        fg_color=CARD_HOVER,
-        button_color=BORDER_STRONG if TERMINAL_STYLE else CARD_HOVER,
-        button_hover_color=TEXT_FAINT if TERMINAL_STYLE else BORDER_STRONG,
-        dropdown_fg_color=CARD,
-        dropdown_hover_color=CARD_HOVER,
-        dropdown_text_color=TEXT,
-        text_color=TEXT,
-        font=ui_font(13),
-        dropdown_font=ui_font(13),
-        dynamic_resizing=False,
-        anchor="w",
-    )
-
-
-def build_checkbox(parent: Any, text: str, variable: Any, command: Any | None = None) -> ctk.CTkCheckBox:
-    return ctk.CTkCheckBox(
-        parent,
-        text=text,
-        variable=variable,
-        command=command,
-        checkbox_width=18,
-        checkbox_height=18,
-        corner_radius=4,
-        border_width=1,
-        fg_color=ACCENT,
-        hover_color=ACCENT_HOVER,
-        border_color=BORDER_STRONG,
-        checkmark_color=ON_ACCENT,
-        text_color=TEXT,
-        font=ui_font(13),
-    )
-
-
-def apply_windows_dark_title_bar(window: Any) -> None:
-    if os.name != "nt":
-        return
+            scale = float(os.environ.get("RWS_UI_SCALE", "") or 0)
+        except ValueError:
+            scale = 0.0
+    chosen: dict[str, str] = {}
+    if "QT_SCALE_FACTOR" not in os.environ and 0.5 <= scale <= 4.0 and scale != 1.0:
+        chosen["QT_SCALE_FACTOR"] = f"{scale:g}"
+    os.environ.update(chosen)
     try:
-        window.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
-        value = ctypes.c_int(1)
-        for attribute in (20, 19):
-            result = ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd,
-                attribute,
-                ctypes.byref(value),
-                ctypes.sizeof(value),
-            )
-            if result == 0:
-                break
-    except Exception:
-        pass
+        app = QApplication(sys.argv[:1])
+    finally:
+        # Qt has read them; the engines and the programs the app starts must not inherit them.
+        for name in chosen:
+            del os.environ[name]
+    app.setApplicationName("RWS Stress Tester")
+    app.setStyle("Fusion")  # the same base on every Windows version; the style sheet does the rest
+    # Both skins are dark: so are the title bars, whatever colours Windows itself is set to.
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme"):
+        hints.setColorScheme(Qt.ColorScheme.Dark)
+    return app
 
 
-def build_button(parent: Any, text: str, role: str = "secondary", **kwargs: Any) -> ctk.CTkButton:
-    palette = {
-        "primary": {"fg_color": ACCENT, "hover_color": ACCENT_HOVER, "text_color": ON_ACCENT, "border_width": 0},
-        "secondary": (
-            {"fg_color": CARD, "hover_color": CARD_HOVER, "text_color": TEXT, "border_width": 1, "border_color": BORDER_STRONG}
-            if TERMINAL_STYLE
-            else {"fg_color": CARD_HOVER, "hover_color": BORDER_STRONG, "text_color": TEXT, "border_width": 0}
-        ),
-        "ghost": {"fg_color": "transparent", "hover_color": CARD_HOVER, "text_color": TEXT_MUTED, "border_width": 0},
-        "danger": {"fg_color": DANGER_BG, "hover_color": DANGER_HOVER_BG, "text_color": DANGER, "border_width": 1, "border_color": DANGER_BORDER},
-        "success": {"fg_color": ACCENT, "hover_color": ACCENT_HOVER, "text_color": ON_ACCENT, "border_width": 0},
-    }[role]
-    kwargs.setdefault("corner_radius", RADIUS if TERMINAL_STYLE else 6)
-    kwargs.setdefault("height", 34)
-    kwargs.setdefault("font", ui_font(13, "semibold" if role in ("primary", "success") else "normal"))
-    return ctk.CTkButton(parent, text=text, text_color_disabled=TEXT_FAINT, **palette, **kwargs)
+def _reserve_line(label: QLabel) -> QLabel:
+    """Keep a label's line when its text is empty, so the screen does not move when it gets one."""
+    label.setMinimumHeight(label.fontMetrics().lineSpacing() + 2)
+    return label
 
 
-def build_panel(parent: Any, title: str | None = None, subtitle: str | None = None, actions: Any | None = None) -> tuple[ctk.CTkFrame, ctk.CTkFrame]:
-    """A titled surface. Returns (panel, body); `actions(header)` may add widgets to the header's right side."""
-    panel = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=RADIUS_LARGE, border_width=1, border_color=BORDER_STRONG if TERMINAL_STYLE else BORDER)
-    panel.grid_columnconfigure(0, weight=1)
-    next_row = 0
-    if title:
-        header = ctk.CTkFrame(panel, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 0 if subtitle else 10))
-        header.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(header, text=terminal_title(title), font=ui_font(14 if TERMINAL_STYLE else 15, "semibold"), text_color=heading_color(), anchor="w").grid(row=0, column=0, sticky="w")
-        if actions is not None:
-            actions(header)
-        next_row = 1
-        if subtitle:
-            ctk.CTkLabel(
-                panel,
-                text=subtitle,
-                font=ui_font(12),
-                text_color=TEXT_MUTED,
-                justify="left",
-                anchor="w",
-            ).grid(row=1, column=0, sticky="ew", padx=18, pady=(2, 10))
-            next_row = 2
-    body = ctk.CTkFrame(panel, fg_color="transparent")
-    body.grid(row=next_row, column=0, sticky="nsew", padx=18, pady=(0 if title else 16, 16))
-    panel.grid_rowconfigure(next_row, weight=1)
-    return panel, body
+class TestPhaseRow(QFrame):
+    """One selectable test phase: switch, name and description, optional option fields, minutes.
 
-
-def terminal_title(text: str) -> str:
-    """Panel and dialog titles: a prompt and capitals in the retro skin."""
-    return f"> {text.upper()}" if TERMINAL_STYLE else text
-
-
-def display_case(text: str) -> str:
-    return text.upper() if TERMINAL_STYLE else text
-
-
-def status_tag(status: str) -> str:
-    return f"[ {status} ]" if TERMINAL_STYLE else f"  {status}  "
-
-
-def heading_color() -> str:
-    """Titles and big readouts glow green in the retro skin and stay white in the modern one."""
-    return ACCENT if TERMINAL_STYLE else TEXT
-
-
-def build_divider(parent: Any) -> ctk.CTkFrame:
-    return ctk.CTkFrame(parent, height=1, fg_color=BORDER, corner_radius=0)
-
-
-def format_duration(seconds: float) -> str:
-    seconds = max(0, int(round(seconds)))
-    hours, rest = divmod(seconds, 3600)
-    minutes, secs = divmod(rest, 60)
-    if hours:
-        return f"{hours}h {minutes:02d}m"
-    if minutes:
-        return f"{minutes}m {secs:02d}s"
-    return f"{secs}s"
-
-
-def status_colors(status: str) -> tuple[str, str]:
-    """(text, background) for a phase status pill."""
-    if status == "PASSED":
-        return ACCENT, ACCENT_BG
-    if status == "ABORTED":
-        return WARNING, WARNING_BG
-    return DANGER, DANGER_BG
-
-
-class TestPhaseRow(ctk.CTkFrame):
-    """One selectable test phase: switch, name and description, optional option fields, minutes."""
+    `advanced` builds what an "Advanced" button next to the name unfolds below the row (the routines
+    of the CPU and RAM phases); `on_advanced_toggle(open)` is told when it is opened or closed.
+    """
 
     def __init__(
         self,
-        parent: Any,
         title: str,
         description: str,
-        enabled_var: ctk.BooleanVar,
-        duration_var: ctk.StringVar,
+        enabled_var: Var[bool],
+        duration_var: Var[str],
         extra_fields: list[dict[str, Any]] | None = None,
+        advanced: Any | None = None,
+        advanced_open: bool = False,
+        on_advanced_toggle: Any | None = None,
     ) -> None:
-        super().__init__(parent, fg_color="transparent", corner_radius=RADIUS)
+        super().__init__()
+        self.setObjectName("phaseRow")
         self.enabled_var = enabled_var
-        self.grid_columnconfigure(1, weight=1)
+        self.description = description
+        self.advanced_open = False
+        self.advanced_panel: Any | None = None
+        self._on_advanced_toggle = on_advanced_toggle
 
-        self.switch = ctk.CTkSwitch(
-            self,
-            text="",
-            variable=enabled_var,
-            width=44,
-            switch_width=38,
-            switch_height=20,
-            fg_color=BORDER_STRONG,
-            progress_color=ACCENT,
-            button_color=TEXT,
-            button_hover_color="#ffffff",
-        )
-        self.switch.grid(row=0, column=0, rowspan=2, padx=(10, 8), pady=10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        top = QHBoxLayout()
+        top.setContentsMargins(10, 9, 12, 9)
+        top.setSpacing(0)
+        outer.addLayout(top)
 
-        self.title_label = ctk.CTkLabel(self, text=display_case(title), font=ui_font(14, "bold" if TERMINAL_STYLE else "semibold"), text_color=TEXT, anchor="w")
-        self.title_label.grid(row=0, column=1, sticky="sw", pady=(9, 0))
-        self.description_label = ctk.CTkLabel(self, text=description, font=ui_font(12), text_color=TEXT_FAINT, anchor="w")
-        self.description_label.grid(row=1, column=1, sticky="nw", pady=(0, 9))
+        self.switch = ToggleSwitch(enabled_var)
+        top.addWidget(self.switch)
+        top.addSpacing(10)
+
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        texts.addStretch(1)  # the name and the description stay together in a row made tall by its fields
+        heading = QHBoxLayout()
+        heading.setSpacing(12)
+        self.title_label = build_label(display_case(title), 14, "bold" if theme.terminal_style() else "semibold")
+        heading.addWidget(self.title_label)
+        if advanced is not None:
+            self.advanced_button = build_button("Advanced", command=self.toggle_advanced, width=104, height=22, font=theme.ui_font(11))
+            heading.addWidget(self.advanced_button)
+        heading.addStretch(1)
+        texts.addLayout(heading)
+        self.description_label = build_label(description, 12, tone="faint", wrap=True)
+        texts.addWidget(self.description_label)
+        texts.addStretch(1)
+        top.addLayout(texts, 1)
 
         if extra_fields:
-            option = ctk.CTkFrame(self, fg_color="transparent")
-            option.grid(row=0, column=2, rowspan=2, sticky="e", padx=(12, 0))
+            option = QGridLayout()
+            option.setContentsMargins(0, 0, 0, 0)
+            option.setHorizontalSpacing(0)
+            option.setVerticalSpacing(6)
             # Several fields stack one per line, so the description keeps its width.
             for index, field in enumerate(extra_fields):
-                pady = (0, 6) if index < len(extra_fields) - 1 else 0
-                ctk.CTkLabel(option, text=field["label"], font=ui_font(12), text_color=TEXT_MUTED).grid(row=index, column=0, sticky="e", padx=(0, 8), pady=pady)
+                option.addWidget(build_label(field["label"], 12, tone="muted", align=RIGHT), index, 0)
+                option.setColumnMinimumWidth(1, 8)
                 if field["kind"] == "entry":
-                    widget = build_entry(option, field["variable"], width=field.get("width", 80))
+                    widget: QWidget = build_entry(field["variable"], width=field.get("width", 80))
                 else:
-                    widget = build_option_menu(option, field["variable"], field["values"], width=field.get("width", 90))
-                widget.grid(row=index, column=1, pady=pady)
+                    widget = OptionMenu(field["variable"], field["values"], width=field.get("width", 90))
+                option.addWidget(widget, index, 2)
                 if field.get("unit"):
-                    ctk.CTkLabel(option, text=field["unit"], font=ui_font(12), text_color=TEXT_MUTED, width=22, anchor="w").grid(
-                        row=index, column=2, padx=(6, 0), pady=pady
-                    )
+                    unit = build_label(field["unit"], 12, tone="muted")
+                    unit.setMinimumWidth(22)
+                    option.setColumnMinimumWidth(3, 6)
+                    option.addWidget(unit, index, 4)
+            top.addSpacing(12)
+            top.addLayout(option)
 
-        minutes = ctk.CTkFrame(self, fg_color="transparent")
-        minutes.grid(row=0, column=3, rowspan=2, sticky="e", padx=(20, 12))
-        build_entry(minutes, duration_var, width=56).grid(row=0, column=0)
-        ctk.CTkLabel(minutes, text="min", font=ui_font(12), text_color=TEXT_MUTED).grid(row=0, column=1, padx=(6, 0))
+        top.addSpacing(20)
+        self.duration_entry = build_entry(duration_var, width=56)
+        top.addWidget(self.duration_entry)
+        top.addSpacing(6)
+        top.addWidget(build_label("min", 12, tone="muted"))
 
-        for widget in (self, self.title_label, self.description_label):
-            widget.bind("<Button-1>", lambda _event: self.enabled_var.set(not self.enabled_var.get()))
-        trace_id = self.enabled_var.trace_add("write", lambda *_args: self.refresh_state())
-        # CTk's bind() targets its internal canvas, so bind <Destroy> on the frame itself.
-        tk.Misc.bind(self, "<Destroy>", lambda event: event.widget is self and self.enabled_var.trace_remove("write", trace_id), "+")
+        if advanced is not None:
+            self.advanced_holder = QWidget()
+            holder = QVBoxLayout(self.advanced_holder)
+            holder.setContentsMargins(12, 0, 12, 12)
+            advanced_frame = QFrame()
+            advanced_frame.setObjectName("advanced")
+            frame_layout = QVBoxLayout(advanced_frame)
+            frame_layout.setContentsMargins(14, 12, 14, 12)
+            self.advanced_panel = advanced()
+            frame_layout.addWidget(self.advanced_panel)
+            holder.addWidget(advanced_frame)
+            self.advanced_holder.hide()
+            outer.addWidget(self.advanced_holder)
+            if advanced_open:
+                self.toggle_advanced()
+
+        enabled_var.watch(self.refresh_state, owner=self)
         self.refresh_state()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        # A click on the row or its name switches the phase; the fields and the Advanced section do not.
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child is None or child in (self.title_label, self.description_label):
+                self.enabled_var.set(not self.enabled_var.get())
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def refresh_state(self) -> None:
         enabled = bool(self.enabled_var.get())
-        self.configure(fg_color=CARD if enabled else "transparent")
-        self.title_label.configure(text_color=TEXT if enabled else TEXT_MUTED)
-        self.description_label.configure(text_color=TEXT_MUTED if enabled else TEXT_FAINT)
+        restyle(self, "on", enabled)
+        set_tone(self.title_label, "text" if enabled else "muted")
+        set_tone(self.description_label, "muted" if enabled else "faint")
+
+    def toggle_advanced(self) -> None:
+        self.advanced_open = not self.advanced_open
+        self.advanced_holder.setVisible(self.advanced_open)
+        self.advanced_button.setText("Hide advanced" if self.advanced_open else "Advanced")
+        if self._on_advanced_toggle is not None:
+            self._on_advanced_toggle(self.advanced_open)
+
+    def set_duration_locked(self, locked: bool, note: str = "") -> None:
+        """The minutes become a readout (they follow the chosen routines), and `note` replaces the
+        end of the description while they do."""
+        self.duration_entry.setEnabled(not locked)
+        restyle(self.duration_entry, "readout", locked)
+        self.description_label.setText(f"{self.description.split(' · ')[0]} · {note}" if locked and note else self.description)
 
 
-def dialog_accent(dialog_type: str) -> str:
-    return {"warning": WARNING, "error": DANGER}.get(dialog_type, ACCENT)
+class CoreChecklist(QFrame):
+    """The drop-down behind Core cycling's Cores button: one check mark per core.
+
+    It hangs under its button as a pop-up and stays open while cores are ticked. Done, Escape, a
+    click anywhere else, or the app being left for another program closes it.
+    """
+
+    def __init__(self, app: "StressTesterApp", anchor: QWidget) -> None:
+        super().__init__(app, Qt.WindowType.Popup)
+        self.app = app
+        self.anchor = anchor
+        self.setObjectName("popup")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(0)
+
+        quick = QHBoxLayout()
+        quick.setSpacing(6)
+        quick.addWidget(build_button("All", command=lambda: self._set_all(True), width=64, height=26, font=theme.ui_font(12)))
+        quick.addWidget(build_button("None", command=lambda: self._set_all(False), width=64, height=26, font=theme.ui_font(12)))
+        quick.addStretch(1)
+        layout.addLayout(quick)
+        layout.addSpacing(8)
+
+        cores = app.cpu_core_list
+        listing = QWidget()
+        rows = QVBoxLayout(listing)
+        rows.setContentsMargins(0, 0, 8, 0)
+        rows.setSpacing(6)
+        for core in cores:
+            # The logical CPU is what the logs and y-cruncher name.
+            rows.addWidget(CheckBox(f"Core {core.index}   (CPU {core.cpus[0]})", app.cycle_core_vars[core.index]))
+        if len(cores) > CORE_CHECKLIST_VISIBLE_ROWS:
+            area = build_scroll_area(listing)
+            area.setFixedHeight(CORE_CHECKLIST_VISIBLE_ROWS * 30)
+            area.setMinimumWidth(listing.sizeHint().width() + 16)
+            layout.addWidget(area)
+        else:
+            layout.addWidget(listing)
+        layout.addSpacing(10)
+        layout.addWidget(build_button("Done", "primary", app.close_core_checklist, width=100, height=28), 0, Qt.AlignmentFlag.AlignRight)
+        self._place()
+
+    def _set_all(self, ticked: bool) -> None:
+        for variable in self.app.cycle_core_vars.values():
+            variable.set(ticked)
+
+    def _place(self) -> None:
+        """Under the button; above it when the screen ends first."""
+        self.adjustSize()
+        below = self.anchor.mapToGlobal(QPoint(0, self.anchor.height() + 2))
+        screen = self.anchor.screen().availableGeometry()
+        x, y = below.x(), below.y()
+        if y + self.height() > screen.bottom():
+            y = max(screen.top(), self.anchor.mapToGlobal(QPoint(0, 0)).y() - self.height() - 2)
+        x = max(screen.left(), min(x, screen.right() - self.width()))
+        self.move(x, y)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self.rect().contains(event.position().toPoint()):
+            button = QRect(self.anchor.mapToGlobal(QPoint(0, 0)), self.anchor.size())
+            if button.contains(event.globalPosition().toPoint()):
+                # A click on the Cores button closes the list. Qt would pass that click on to the
+                # button, which would open the list again.
+                self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+        super().mousePressEvent(event)  # a pop-up closes on a click outside it
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.app.core_checklist is self:
+            self.app.core_checklist = None
+        super().closeEvent(event)
 
 
-def _build_dialog_shell(window: ctk.CTkToplevel, title: str, accent: str) -> ctk.CTkFrame:
-    """Window chrome shared by the small dialogs: accent strip, title. Returns the content frame."""
-    window.configure(fg_color=PANEL)
-    window.grid_rowconfigure(1, weight=1)
-    window.grid_columnconfigure(0, weight=1)
-    ctk.CTkFrame(window, height=3, fg_color=accent, corner_radius=0).grid(row=0, column=0, sticky="ew")
-    content = ctk.CTkFrame(window, fg_color="transparent")
-    content.grid(row=1, column=0, sticky="nsew", padx=24, pady=(18, 20))
-    content.grid_columnconfigure(0, weight=1)
-    ctk.CTkLabel(
-        content,
-        text=terminal_title(title),
-        font=ui_font(16 if TERMINAL_STYLE else 17, "semibold"),
-        text_color=accent if TERMINAL_STYLE else TEXT,
-        anchor="w",
-    ).grid(row=0, column=0, sticky="w")
-    window.after(0, lambda: apply_windows_dark_title_bar(window))
-    return content
+class RoutinePanel(QWidget):
+    """The routines of a CPU or RAM phase, in the phase's Advanced section.
 
+    Automatic shows what the schedule picks for the phase's time. Custom lets every routine be
+    switched on with its own time; the phase then lasts as long as they add up to. The choices are
+    kept in the app (routine_* variables), so they survive the screen being rebuilt for a theme.
+    """
 
-class AppMessageDialog(ctk.CTkToplevel):
-    def __init__(
-        self,
-        master: Any,
-        title: str,
-        message: str,
-        dialog_type: str = "info",
-        buttons: list[tuple[str, str, Any]] | None = None,
-        default_result: Any = None,
-    ) -> None:
-        super().__init__(master)
-        self.result = default_result
+    def __init__(self, app: "StressTesterApp", phase_key: str) -> None:
+        super().__init__()
+        self.app = app
+        self.phase_key = phase_key
+        self.rows: dict[str, dict[str, Any]] = {}
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        self.title(title)
-        self.geometry("560x320")
-        self.minsize(480, 260)
-        self.transient(master)
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        self.bind("<Escape>", lambda _event: self._close())
+        self.mode_switch = SegmentedButton(list(ROUTINE_MODE_LABELS.values()), height=30)
+        self.mode_switch.picked.connect(self._on_mode_selected)
+        layout.addWidget(self.mode_switch, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addSpacing(8)
+        self.hint_label = build_label("", 12, tone="muted", wrap=True)
+        layout.addWidget(self.hint_label)
+        layout.addSpacing(6)
+        for routine in ROUTINES[phase_key]:
+            layout.addWidget(self._build_row(routine))
+        self.refresh()
 
-        content = _build_dialog_shell(self, title, dialog_accent(dialog_type))
-        content.grid_rowconfigure(1, weight=1)
+    def _build_row(self, routine: Routine) -> QWidget:
+        row = QWidget()
+        grid = QGridLayout(row)
+        grid.setContentsMargins(0, 3, 0, 3)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(0)
+        grid.setColumnStretch(0, 1)
 
-        self.message_box = ctk.CTkTextbox(
-            content,
-            fg_color=PANEL,
-            border_width=0,
-            border_spacing=0,
-            text_color=TEXT_MUTED,
-            font=ui_font(13),
-            wrap="word",
-            activate_scrollbars=True,
-            scrollbar_button_color=BORDER_STRONG,
-        )
-        self.message_box.grid(row=1, column=0, sticky="nsew", pady=(10, 16))
-        self.message_box._textbox.configure(padx=0, spacing2=2)
-        self.message_box.insert("1.0", message)
-        self.message_box.configure(state="disabled")
+        name = QHBoxLayout()
+        name.setSpacing(10)
+        # Shows the schedule's pick under Automatic and the operator's own choice under Custom.
+        checkbox = CheckBox(routine.title, dim_unticked=True)
+        checkbox.setMinimumWidth(150)  # the widest title, so the "i" buttons line up
+        checkbox.clicked.connect(lambda *_args: self._on_ticked(routine.key))
+        name.addWidget(checkbox)
+        # What the routine tests, on request.
+        info = build_button("i", command=lambda: self._show_info(routine), font=theme.ui_font(12, "bold"))
+        info.setProperty("compact", True)
+        info.setFixedSize(22, 22)
+        name.addWidget(info)
+        name.addStretch(1)
+        grid.addLayout(name, 0, 0)
+        summary = build_label(routine.summary, 12, tone="faint", wrap=True)
+        summary.setContentsMargins(28, 0, 0, 0)
+        grid.addWidget(summary, 1, 0)
 
-        button_bar = ctk.CTkFrame(content, fg_color="transparent")
-        button_bar.grid(row=2, column=0, sticky="e")
-        for index, (label, role, value) in enumerate(buttons or [("OK", "primary", True)]):
-            build_button(
-                button_bar,
-                label,
-                role=role,
-                width=110,
-                command=lambda v=value: self._set_result(v),
-            ).grid(row=0, column=index, padx=(8 if index > 0 else 0, 0))
+        # The routines that load one core have settings of their own: Single core its core, beside
+        # the time; Core cycling its cores and the time per core, on a line below.
+        core_field: QWidget | None = None
+        core_controls: list[QWidget] = []
+        if routine.load == SINGLE_CORE:
+            core_field = QWidget()
+            field = QHBoxLayout(core_field)
+            field.setContentsMargins(0, 0, 0, 0)
+            field.setSpacing(8)
+            field.addWidget(build_label("Core", 12, tone="muted"))
+            core_controls.append(OptionMenu(self.app.single_core_var, self.app.core_options, width=96))
+            field.addWidget(core_controls[-1])
+            grid.addWidget(core_field, 0, 2, 2, 1)
+        elif routine.load == CORE_CYCLE:
+            core_field = QWidget()
+            field = QHBoxLayout(core_field)
+            field.setContentsMargins(28, 6, 0, 2)
+            field.setSpacing(0)
+            field.addWidget(build_label("Cores", 12, tone="muted"))
+            field.addSpacing(8)
+            # Opens the list of cores with a check mark each; says which ones are ticked.
+            self.cores_button = build_button(ALL_CORES_OPTION, command=self._toggle_core_checklist, width=132, height=32)
+            self.cores_button.setProperty("align", "left")
+            core_controls.append(self.cores_button)
+            field.addWidget(self.cores_button)
+            field.addSpacing(18)
+            field.addWidget(build_label("Per core", 12, tone="muted"))
+            field.addSpacing(8)
+            core_controls.append(OptionMenu(self.app.core_turn_var, list(CORE_TURN_OPTIONS), width=88, editable=True))
+            field.addWidget(core_controls[-1])
+            field.addSpacing(6)
+            field.addWidget(build_label("s", 12, tone="muted"))
+            field.addStretch(1)
+            grid.addWidget(core_field, 2, 0, 1, 4)
 
-        self.after(10, self._activate_modal)
-
-    def _activate_modal(self) -> None:
-        self.grab_set()
-        self.focus_force()
-
-    def _set_result(self, value: Any) -> None:
-        self.result = value
-        self.destroy()
-
-    def _close(self) -> None:
-        self.destroy()
-
-    def show(self) -> Any:
-        self.wait_window()
-        return self.result
-
-
-class AppInputDialog(ctk.CTkToplevel):
-    def __init__(
-        self,
-        master: Any,
-        title: str,
-        prompt: str,
-        default_value: str = "",
-        confirm_label: str = "Save",
-        cancel_label: str = "Cancel",
-    ) -> None:
-        super().__init__(master)
-        self.result: str | None = None
-
-        self.title(title)
-        self.geometry("480x220")
-        self.resizable(False, False)
-        self.transient(master)
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        self.bind("<Escape>", lambda _event: self._close())
-
-        content = _build_dialog_shell(self, title, ACCENT)
-        ctk.CTkLabel(content, text=prompt, text_color=TEXT_MUTED, font=ui_font(13), anchor="w").grid(
-            row=1, column=0, sticky="w", pady=(8, 6)
-        )
-        self.input_var = ctk.StringVar(value=default_value)
-        self.entry = build_entry(content, self.input_var, width=380, justify="left")
-        self.entry.grid(row=2, column=0, sticky="ew")
-        self.entry.bind("<Return>", lambda _event: self._submit())
-
-        button_bar = ctk.CTkFrame(content, fg_color="transparent")
-        button_bar.grid(row=3, column=0, sticky="e", pady=(18, 0))
-        build_button(button_bar, cancel_label, role="secondary", width=110, command=self._close).grid(row=0, column=0)
-        build_button(button_bar, confirm_label, role="primary", width=110, command=self._submit).grid(row=0, column=1, padx=(8, 0))
-
-        self.after(10, self._activate_modal)
-
-    def _activate_modal(self) -> None:
-        self.grab_set()
-        self.focus_force()
-        self.entry.focus_set()
-        self.entry.select_range(0, "end")
-
-    def _submit(self) -> None:
-        value = self.input_var.get().strip()
-        self.result = value if value else None
-        self.destroy()
-
-    def _close(self) -> None:
-        self.destroy()
-
-    def show(self) -> str | None:
-        self.wait_window()
-        return self.result
-
-
-class AppFilePickerDialog(ctk.CTkToplevel):
-    def __init__(
-        self,
-        master: Any,
-        title: str,
-        prompt: str,
-        initial_path: Path,
-        file_extensions: tuple[str, ...],
-        shortcut_targets: list[tuple[str, Path]] | None = None,
-        confirm_label: str = "Use File",
-        cancel_label: str = "Cancel",
-    ) -> None:
-        super().__init__(master)
-        self.result: str | None = None
-        self.image_cache: dict[tuple[str, tuple[int, int]], ctk.CTkImage | None] = {}
-        self.preview_image_ref: ctk.CTkImage | None = None
-        self.file_extensions = {
-            suffix.lower() if suffix.startswith(".") else f".{suffix.lower()}"
-            for suffix in file_extensions
+        time_field = QWidget()
+        time_layout = QHBoxLayout(time_field)
+        time_layout.setContentsMargins(0, 0, 0, 0)
+        time_layout.setSpacing(6)
+        entry = build_entry(self.app.routine_minutes_vars[self.phase_key][routine.key], width=56)
+        time_layout.addWidget(entry)
+        unit = build_label("min", 12, tone="muted")
+        time_layout.addWidget(unit)
+        # Automatic: the routine's share of the phase instead of a field.
+        share = build_label("", 12, tone="muted", align=RIGHT)
+        share.setMinimumWidth(86)
+        share.setFixedHeight(32)
+        time_layout.addWidget(share)
+        grid.addWidget(time_field, 0, 3, 2, 1, RIGHT)
+        self.rows[routine.key] = {
+            "routine": routine, "row": row, "checkbox": checkbox, "summary": summary,
+            "core_field": core_field, "core_controls": core_controls, "entry": entry, "unit": unit, "share": share,
         }
-        self.shortcut_targets: list[tuple[str, Path]] = []
-        seen_targets: set[str] = set()
-        for label, target in shortcut_targets or []:
-            target_path = Path(target)
-            if not target_path.exists():
-                continue
-            target_key = str(target_path)
-            if target_key in seen_targets:
-                continue
-            seen_targets.add(target_key)
-            self.shortcut_targets.append((label, target_path))
+        return row
 
-        self.current_dir = self._resolve_initial_dir(Path(initial_path))
-        self.selected_path: Path | None = None
-        if Path(initial_path).is_file() and self._is_allowed_file(Path(initial_path)):
-            self.selected_path = Path(initial_path)
-            self.current_dir = self.selected_path.parent
+    def _on_ticked(self, key: str) -> None:
+        # Only Custom leaves the boxes enabled.
+        self.app.routine_enabled_vars[self.phase_key][key].set(self.rows[key]["checkbox"].isChecked())
 
-        self.location_targets = self._build_location_targets()
-        self.location_map = {label: path for label, path in self.location_targets}
-        self.location_var = ctk.StringVar(value="")
-        self.selected_path_var = ctk.StringVar(value=str(self.selected_path) if self.selected_path else "")
-
-        self.title(title)
-        self.geometry("1080x760")
-        self.minsize(900, 620)
-        self.transient(master)
-        self.configure(fg_color=BG)
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        self.bind("<Escape>", lambda _event: self._close())
-
-        self.grid_rowconfigure(1, weight=1)
-        self.grid_columnconfigure(0, weight=1)
-        self.after(0, lambda: apply_windows_dark_title_bar(self))
-
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 12))
-        header.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(header, text=terminal_title(title), font=ui_font(20, "semibold"), text_color=heading_color(), anchor="w").grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(header, text=prompt, font=ui_font(12), text_color=TEXT_MUTED, anchor="w").grid(row=1, column=0, sticky="w")
-        self.location_menu = build_option_menu(
-            header,
-            variable=self.location_var,
-            values=list(self.location_map.keys()),
-            width=280,
-            command=self._open_location_from_menu,
-        )
-        self.location_menu.grid(row=0, column=1, rowspan=2, sticky="e")
-
-        listing_body = ctk.CTkFrame(self, fg_color="transparent")
-        listing_body.grid(row=1, column=0, sticky="nsew", padx=24)
-        listing_body.grid_rowconfigure(0, weight=1)
-        listing_body.grid_columnconfigure(0, weight=3)
-        listing_body.grid_columnconfigure(1, weight=2)
-
-        self.list_frame = ctk.CTkScrollableFrame(
-            listing_body,
-            fg_color=PANEL,
-            corner_radius=RADIUS_LARGE,
-            border_width=1,
-            border_color=BORDER,
-            scrollbar_button_color=BORDER_STRONG,
-            scrollbar_button_hover_color=TEXT_FAINT,
-        )
-        self.list_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        self.list_frame.grid_columnconfigure(0, weight=1)
-
-        preview_frame = ctk.CTkFrame(
-            listing_body,
-            fg_color=PANEL,
-            corner_radius=RADIUS_LARGE,
-            border_width=1,
-            border_color=BORDER,
-        )
-        preview_frame.grid(row=0, column=1, sticky="nsew")
-        preview_frame.grid_columnconfigure(0, weight=1)
-        preview_frame.grid_rowconfigure(1, weight=1)
-
-        ctk.CTkLabel(
-            preview_frame,
-            text="Preview",
-            text_color=TEXT,
-            font=ui_font(14, "semibold"),
-            anchor="w",
-        ).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 8))
-
-        self.preview_image_label = ctk.CTkLabel(
-            preview_frame,
-            text="Select a logo file to preview.",
-            text_color=TEXT_FAINT,
-            font=ui_font(12),
-            fg_color=FIELD,
-            corner_radius=RADIUS,
-            anchor="center",
-            justify="center",
-            width=320,
-            height=260,
-        )
-        self.preview_image_label.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 12))
-
-        self.preview_name_label = ctk.CTkLabel(
-            preview_frame,
-            text="No file selected",
-            text_color=TEXT_MUTED,
-            font=ui_font(14, "semibold"),
-            anchor="w",
-        )
-        self.preview_name_label.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 4))
-
-        self.preview_meta_label = ctk.CTkLabel(
-            preview_frame,
-            text="PNG and JPG thumbnails appear in the list.",
-            text_color=TEXT_FAINT,
-            font=ui_font(12),
-            anchor="w",
-            justify="left",
-        )
-        self.preview_meta_label.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 16))
-
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=2, column=0, sticky="ew", padx=24, pady=(14, 20))
-        footer.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(footer, text="Selected", text_color=TEXT_MUTED, font=ui_font(12), anchor="w").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        self.selected_entry = build_entry(footer, self.selected_path_var, justify="left")
-        self.selected_entry.grid(row=0, column=1, sticky="ew")
-        button_bar = ctk.CTkFrame(footer, fg_color="transparent")
-        button_bar.grid(row=0, column=2, sticky="e", padx=(12, 0))
-        build_button(button_bar, cancel_label, role="secondary", width=100, command=self._close).grid(row=0, column=0)
-        self.confirm_button = build_button(button_bar, confirm_label, role="primary", width=110, command=self._submit)
-        self.confirm_button.grid(row=0, column=1, padx=(8, 0))
-
-        self._set_selected_path(self.selected_path)
-        self._refresh_listing(scroll_to_top=True)
-        self.after(10, self._activate_modal)
-
-    def _activate_modal(self) -> None:
-        self.grab_set()
-        self.focus_force()
-        self.location_menu.focus_set()
-
-    def _resolve_initial_dir(self, initial_path: Path) -> Path:
-        if initial_path.exists():
-            if initial_path.is_dir():
-                return initial_path
-            if initial_path.is_file():
-                return initial_path.parent
-
-        if initial_path.parent.exists():
-            return initial_path.parent
-
-        for _label, target in self.shortcut_targets:
-            if target.is_dir():
-                return target
-            if target.parent.exists():
-                return target.parent
-
-        home_dir = Path.home()
-        return home_dir if home_dir.exists() else Path.cwd()
-
-    def _build_location_targets(self) -> list[tuple[str, Path]]:
-        locations: list[tuple[str, Path]] = []
-        seen_paths: set[str] = set()
-
-        def add_location(label: str, path: Path) -> None:
-            target = Path(path)
-            if not target.exists() or not target.is_dir():
-                return
-            path_key = str(target).casefold()
-            if path_key in seen_paths:
-                return
-            seen_paths.add(path_key)
-            locations.append((label, target))
-
-        for label, path in self.shortcut_targets:
-            add_location(label, path)
-
-        home_dir = Path.home()
-        standard_dirs = [
-            ("Desktop", home_dir / "Desktop"),
-            ("Documents", home_dir / "Documents"),
-            ("Downloads", home_dir / "Downloads"),
-            ("Pictures", home_dir / "Pictures"),
-            ("Music", home_dir / "Music"),
-            ("Videos", home_dir / "Videos"),
-        ]
-        for label, path in standard_dirs:
-            add_location(label, path)
-
-        drive_roots: list[Path] = []
-        seen_drives: set[str] = set()
-        for partition in psutil.disk_partitions(all=False):
-            raw_mount = partition.mountpoint or partition.device
-            if not raw_mount:
-                continue
-            normalized_mount = raw_mount.rstrip("\\/") + "\\"
-            drive_key = normalized_mount.casefold()
-            if drive_key in seen_drives:
-                continue
-            seen_drives.add(drive_key)
-            drive_path = Path(normalized_mount)
-            if drive_path.exists() and drive_path.is_dir():
-                drive_roots.append(drive_path)
-        for drive_path in sorted(drive_roots, key=lambda item: str(item).upper()):
-            add_location(str(drive_path), drive_path)
-
-        if not locations:
-            add_location(str(self.current_dir), self.current_dir)
-
-        return locations
-
-    @staticmethod
-    def _path_contains(path: Path, candidate: Path) -> bool:
-        return path == candidate or candidate in path.parents
-
-    def _sync_location_menu(self) -> None:
-        if not self.location_targets:
-            return
-
-        best_label = self.location_targets[0][0]
-        best_depth = -1
-        current_dir = self.current_dir
-        for label, target in self.location_targets:
-            if self._path_contains(current_dir, target):
-                depth = len(target.parts)
-                if depth > best_depth:
-                    best_label = label
-                    best_depth = depth
-        self.location_var.set(best_label)
-
-    def _open_location_from_menu(self, selected_label: str) -> None:
-        target = self.location_map.get(selected_label)
-        if target is not None:
-            self._open_directory(target)
-
-    def _is_allowed_file(self, path: Path) -> bool:
-        return path.is_file() and path.suffix.lower() in self.file_extensions
-
-    @staticmethod
-    def _is_hidden_path(path: Path) -> bool:
-        if path.name.startswith("."):
-            return True
-        if os.name == "nt":
-            try:
-                attributes = ctypes.windll.kernel32.GetFileAttributesW(str(path))
-            except Exception:
-                return False
-            if attributes == -1:
-                return False
-            return bool(attributes & 0x2 or attributes & 0x4)
-        return False
-
-    @staticmethod
-    def _format_file_size(size_bytes: int) -> str:
-        size = float(size_bytes)
-        for unit in ("B", "KB", "MB", "GB"):
-            if size < 1024.0 or unit == "GB":
-                return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-            size /= 1024.0
-        return f"{size_bytes} B"
-
-    @staticmethod
-    def _format_timestamp(timestamp: float) -> str:
-        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
-
-    def _load_ctk_image(self, path: Path, size: tuple[int, int]) -> ctk.CTkImage | None:
-        cache_key = (str(path), size)
-        if cache_key in self.image_cache:
-            return self.image_cache[cache_key]
-
-        try:
-            with Image.open(path) as image:
-                image = ImageOps.exif_transpose(image)
-                if image.mode not in ("RGB", "RGBA"):
-                    image = image.convert("RGBA")
-                contained = ImageOps.contain(image, size, method=IMAGE_RESAMPLING)
-                canvas = Image.new("RGBA", size, (0, 0, 0, 0))
-                offset = ((size[0] - contained.width) // 2, (size[1] - contained.height) // 2)
-                canvas.paste(contained, offset, contained if contained.mode == "RGBA" else None)
-                ctk_image = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=size)
-        except Exception:
-            ctk_image = None
-
-        self.image_cache[cache_key] = ctk_image
-        return ctk_image
-
-    def _get_folder_icon(self, size: tuple[int, int]) -> ctk.CTkImage:
-        cache_key = ("__folder__", size)
-        cached = self.image_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        canvas = Image.new("RGBA", size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(canvas)
-        width, height = size
-        body = (
-            max(3, width * 0.14),
-            max(12, height * 0.34),
-            width - max(3, width * 0.08),
-            height - max(5, height * 0.14),
-        )
-        tab = (
-            max(5, width * 0.14),
-            max(5, height * 0.18),
-            width * 0.48,
-            height * 0.42,
-        )
-        draw.rounded_rectangle(tab, radius=4, fill="#2c5c41", outline=None)
-        draw.rounded_rectangle(body, radius=6, fill="#1d3a2a", outline=None)
-        draw.line(
-            [(body[0] + 6, body[1] + 7), (body[2] - 6, body[1] + 7)],
-            fill=ACCENT,
-            width=2,
-        )
-
-        folder_image = ctk.CTkImage(light_image=canvas, dark_image=canvas, size=size)
-        self.image_cache[cache_key] = folder_image
-        return folder_image
-
-    def _set_selected_path(self, path: Path | None) -> None:
-        self.selected_path = path
-        self.selected_path_var.set(str(path) if path else "")
-        self.confirm_button.configure(state="normal" if path else "disabled")
-        self._update_preview()
-
-    def _scroll_listing_to_top(self) -> None:
-        canvas = getattr(self.list_frame, "_parent_canvas", None)
-        if canvas is None:
-            return
-        try:
-            self.update_idletasks()
-            canvas.yview_moveto(0)
-        except Exception:
-            return
-
-    def _open_directory(self, path: Path) -> None:
-        target = Path(path)
-        if not target.exists() or not target.is_dir():
-            return
-        self.current_dir = target
-        self._set_selected_path(None)
-        self._refresh_listing(scroll_to_top=True)
-
-    def _select_file(self, path: Path) -> None:
-        if not self._is_allowed_file(path):
-            return
-        self._set_selected_path(path)
-        self._refresh_listing(scroll_to_top=False)
-
-    def _submit_selected(self, path: Path) -> None:
-        self._set_selected_path(path)
-        self._submit()
-
-    def _refresh_listing(self, scroll_to_top: bool = False) -> None:
-        for widget in self.list_frame.winfo_children():
-            widget.destroy()
-
-        self._sync_location_menu()
-        has_parent = self.current_dir.parent != self.current_dir
-
-        try:
-            entries = [entry for entry in self.current_dir.iterdir() if not self._is_hidden_path(entry)]
-        except OSError:
-            return
-
-        folders = sorted([entry for entry in entries if entry.is_dir()], key=lambda item: item.name.lower())
-        files = sorted(
-            [entry for entry in entries if self._is_allowed_file(entry)],
-            key=lambda item: item.name.lower(),
-        )
-
-        if self.selected_path is not None and self.selected_path.parent != self.current_dir:
-            self._set_selected_path(None)
-
-        if not folders and not files and not has_parent:
-            ctk.CTkLabel(
-                self.list_frame,
-                text="No folders or matching image files were found here.",
-                text_color=TEXT_FAINT,
-                font=ui_font(12),
-                anchor="center",
-                justify="center",
-            ).grid(row=0, column=0, sticky="ew", padx=14, pady=14)
-            if scroll_to_top:
-                self.after_idle(self._scroll_listing_to_top)
-            return
-
-        row_index = 0
-        if has_parent:
-            self._add_parent_row(row_index)
-            row_index += 1
-        for folder in folders:
-            self._add_path_row(row_index, folder, is_directory=True)
-            row_index += 1
-        for file_path in files:
-            self._add_path_row(row_index, file_path, is_directory=False)
-            row_index += 1
-
-        self._update_preview()
-        if scroll_to_top:
-            self.after_idle(self._scroll_listing_to_top)
-
-    def _add_parent_row(self, row_index: int) -> None:
-        parent_dir = self.current_dir.parent
-        row = ctk.CTkFrame(
-            self.list_frame,
-            fg_color=CARD,
-            corner_radius=RADIUS,
-            border_width=1,
-            border_color=CARD,
-        )
-        row.grid(row=row_index, column=0, sticky="ew", padx=6, pady=3)
-        row.grid_columnconfigure(1, weight=1)
-
-        thumbnail = ctk.CTkLabel(
-            row,
-            text="",
-            text_color=TEXT_MUTED,
-            font=ui_font(11, "semibold"),
-            fg_color=FIELD,
-            corner_radius=RADIUS,
-            width=44,
-            height=44,
-            anchor="center",
-            justify="center",
-        )
-        thumbnail.grid(row=0, column=0, rowspan=2, padx=(10, 12), pady=8)
-        folder_icon = self._get_folder_icon((40, 40))
-        thumbnail.configure(image=folder_icon)
-        thumbnail.image = folder_icon
-
-        name_label = ctk.CTkLabel(
-            row,
-            text="(...)",
-            text_color=TEXT,
-            font=ui_font(14, "semibold"),
-            anchor="w",
-        )
-        name_label.grid(row=0, column=1, sticky="w", pady=(8, 0))
-
-        meta_label = ctk.CTkLabel(
-            row,
-            text=f"Go to parent folder | {parent_dir}",
-            text_color=TEXT_FAINT,
-            font=ui_font(11),
-            anchor="w",
-        )
-        meta_label.grid(row=1, column=1, sticky="w", pady=(0, 8))
-
-        build_button(
-            row,
-            "Up",
-            role="secondary",
-            width=84,
-            height=30,
-            command=lambda p=parent_dir: self._open_directory(p),
-        ).grid(row=0, column=2, rowspan=2, padx=10, pady=8)
-
-        clickable_widgets = (row, thumbnail, name_label, meta_label)
-        for widget in clickable_widgets:
-            widget.bind("<Double-Button-1>", lambda _event, p=parent_dir: self._open_directory(p))
-
-    def _add_path_row(self, row_index: int, path: Path, is_directory: bool) -> None:
-        is_selected = not is_directory and self.selected_path == path
-        row = ctk.CTkFrame(
-            self.list_frame,
-            fg_color=ACCENT_BG if is_selected else CARD,
-            corner_radius=RADIUS,
-            border_width=1,
-            border_color=ACCENT if is_selected else BORDER,
-        )
-        row.grid(row=row_index, column=0, sticky="ew", padx=6, pady=3)
-        row.grid_columnconfigure(1, weight=1)
-
-        thumbnail = ctk.CTkLabel(
-            row,
-            text="",
-            text_color=TEXT_MUTED,
-            font=ui_font(11, "semibold"),
-            fg_color=FIELD,
-            corner_radius=RADIUS,
-            width=44,
-            height=44,
-            anchor="center",
-            justify="center",
-        )
-        thumbnail.grid(row=0, column=0, rowspan=2, padx=(10, 12), pady=8)
-        if is_directory:
-            folder_icon = self._get_folder_icon((40, 40))
-            thumbnail.configure(image=folder_icon)
-            thumbnail.image = folder_icon
+    def _toggle_core_checklist(self) -> None:
+        if self.app.core_checklist is not None:
+            self.app.close_core_checklist()
         else:
-            thumb_image = self._load_ctk_image(path, (40, 40))
-            if thumb_image is not None:
-                thumbnail.configure(image=thumb_image)
-                thumbnail.image = thumb_image
+            self.app.open_core_checklist(self.cores_button)
+
+    def _on_mode_selected(self, label: str) -> None:
+        mode = next((key for key, value in ROUTINE_MODE_LABELS.items() if value == label), ROUTINES_AUTOMATIC)
+        self.app.routine_mode_vars[self.phase_key].set(mode)
+
+    def refresh(self) -> None:
+        """Show the mode, and each routine as the schedule picks it or as the operator set it."""
+        app, phase = self.app, self.phase_key
+        custom = app.routine_mode_vars[phase].get() == ROUTINES_CUSTOM
+        self.mode_switch.set(ROUTINE_MODE_LABELS[ROUTINES_CUSTOM if custom else ROUTINES_AUTOMATIC])
+        minutes = app._parse_duration_minutes(app.duration_vars[phase].get())
+        picked = automatic_plan(phase, minutes * 60, len(app.cpu_core_list)) if minutes else {}
+
+        for key, widgets in self.rows.items():
+            routine: Routine = widgets["routine"]
+            if custom:
+                selected = bool(app.routine_enabled_vars[phase][key].get())
+                widgets["share"].hide()
+                widgets["entry"].show()
+                widgets["unit"].show()
+                widgets["entry"].setEnabled(selected)
             else:
-                thumbnail.configure(text="IMG")
+                selected = key in picked
+                widgets["entry"].hide()
+                widgets["unit"].hide()
+                if selected:
+                    share = format_duration(picked[key])
+                elif routine.load == SINGLE_CORE:
+                    share = "Custom only"
+                else:
+                    share = "does not fit"
+                widgets["share"].setText(share)
+                set_tone(widgets["share"], "muted" if selected else "faint")
+                widgets["share"].show()
+            widgets["checkbox"].setChecked(selected)
+            widgets["checkbox"].setEnabled(custom)
+            if widgets["core_field"] is not None:
+                widgets["core_field"].setVisible(custom)
+                for control in widgets["core_controls"]:
+                    control.setEnabled(custom and selected)
+            if routine.load == CORE_CYCLE:
+                self.cores_button.setText(f"{app.cycle_cores_text()}  ▾")
+                if not (custom and selected):
+                    app.close_core_checklist()
+            summary = routine.summary
+            if custom and selected and routine.load == CORE_CYCLE:
+                summary += f"\n{app.core_cycle_outline()}"  # what the time and Per core come to
+            widgets["summary"].setText(summary)
+            set_tone(widgets["summary"], "muted" if selected else "faint")
 
-        name_label = ctk.CTkLabel(
-            row,
-            text=path.name,
-            text_color=TEXT,
-            font=ui_font(14, "semibold"),
-            anchor="w",
-        )
-        name_label.grid(row=0, column=1, sticky="w", pady=(8, 0))
-
-        meta_text = "Folder"
-        if not is_directory:
-            try:
-                file_size = self._format_file_size(path.stat().st_size)
-            except OSError:
-                file_size = "Unknown size"
-            meta_text = f"{path.suffix.upper().lstrip('.')} image | {file_size}"
-
-        meta_label = ctk.CTkLabel(
-            row,
-            text=meta_text,
-            text_color=TEXT_FAINT,
-            font=ui_font(11),
-            anchor="w",
-        )
-        meta_label.grid(row=1, column=1, sticky="w", pady=(0, 8))
-
-        if is_directory:
-            action = lambda p=path: self._open_directory(p)
-            button_text = "Open"
-            role = "secondary"
+        if custom:
+            total = app.custom_routine_minutes(phase)
+            hint = "Custom: the ticked routines run from top to bottom, each for its own time. "
+            hint += f"The phase lasts as long as they add up to: {total} min." if total else "Tick at least one and give it a time."
+        elif minutes:
+            ranked = sum(1 for widgets in self.rows.values() if widgets["routine"].load != SINGLE_CORE)
+            hint = f"Automatic: {len(picked)} of {ranked} routines fit the phase's {minutes} min, the most valuable first, and share it."
+            if CORE_CYCLE in picked:
+                hint += " Core cycling runs first, one core at a time; the others then take turns on all cores."
+            elif CORE_CYCLE in self.rows:
+                needed = core_cycle_min_minutes(len(app.cpu_core_list))
+                hint += f" Core cycling joins when the phase has room for its {needed} min (10 seconds per core)."
+            if SINGLE_CORE in self.rows:
+                hint += " Single core runs only when chosen under Custom."
         else:
-            action = lambda p=path: self._select_file(p)
-            button_text = "Selected" if is_selected else "Select"
-            role = "primary" if is_selected else "secondary"
+            hint = "Automatic: the most valuable routines that fit the phase's time share it."
+        self.hint_label.setText(hint)
 
-        build_button(
-            row,
-            button_text,
-            role=role,
-            width=84,
-            height=30,
-            command=action,
-        ).grid(row=0, column=2, rowspan=2, padx=10, pady=8)
-
-        clickable_widgets = (row, thumbnail, name_label, meta_label)
-        if is_directory:
-            for widget in clickable_widgets:
-                widget.bind("<Double-Button-1>", lambda _event, p=path: self._open_directory(p))
-        else:
-            for widget in clickable_widgets:
-                widget.bind("<Button-1>", lambda _event, p=path: self._select_file(p))
-                widget.bind("<Double-Button-1>", lambda _event, p=path: self._submit_selected(p))
-
-    def _update_preview(self) -> None:
-        if self.selected_path is None:
-            self.preview_image_ref = None
-            self.preview_image_label.configure(
-                image=None,
-                text="Select a logo file to preview.",
-                text_color=TEXT_FAINT,
+    def _show_info(self, routine: Routine) -> None:
+        message = f"{routine.summary}\n\n{routine.info}"
+        cores = self.app.cpu_core_list
+        if routine.load == SINGLE_CORE and cores:
+            message += f"\n\nOn this processor Auto is {fastest_core(cores).label}."
+        elif routine.load == CORE_CYCLE and cores:
+            message += (
+                f"\n\nThis processor has {len(cores)} cores, so the routine needs at least {core_cycle_min_minutes(len(cores))} min "
+                "(more with a longer time per core)."
             )
-            self.preview_name_label.configure(text="No file selected", text_color=TEXT_MUTED)
-            self.preview_meta_label.configure(
-                text="PNG and JPG thumbnails appear in the list.",
-                text_color=TEXT_FAINT,
-            )
-            return
+            if self.app.routine_mode_vars[self.phase_key].get() == ROUTINES_CUSTOM:
+                message += f" As set now: {self.app.core_cycle_outline()}."
+        self.app._show_dialog(f"{routine.title} routine", message, size=(640, 520))
 
-        path = self.selected_path
-        try:
-            file_stat = path.stat()
-            with Image.open(path) as image:
-                image = ImageOps.exif_transpose(image)
-                width, height = image.size
-        except Exception as exc:
-            self.preview_image_ref = None
-            self.preview_image_label.configure(
-                image=None,
-                text="Preview unavailable",
-                text_color=DANGER,
-            )
-            self.preview_name_label.configure(text=path.name, text_color=TEXT)
-            self.preview_meta_label.configure(text=f"Unable to load image: {exc}", text_color=DANGER)
-            return
 
-        preview_image = self._load_ctk_image(path, (320, 240))
-        self.preview_image_ref = preview_image
-        if preview_image is not None:
-            self.preview_image_label.configure(image=preview_image, text="")
-        else:
-            self.preview_image_label.configure(
-                image=None,
-                text="Preview unavailable",
-                text_color=DANGER,
-            )
-
-        self.preview_name_label.configure(text=path.name, text_color=TEXT)
-        self.preview_meta_label.configure(
-            text=(
-                f"{width} x {height}px\n"
-                f"{self._format_file_size(file_stat.st_size)}\n"
-                f"Modified {self._format_timestamp(file_stat.st_mtime)}"
-            ),
-            text_color=TEXT_MUTED,
-        )
-
-    def _submit(self) -> None:
-        if self.selected_path is None:
-            return
-        self.result = str(self.selected_path)
-        self.destroy()
-
-    def _close(self) -> None:
-        self.destroy()
-
-    def show(self) -> str | None:
-        self.wait_window()
-        return self.result
-
-
-class LogViewerModal(ctk.CTkToplevel):
-    def __init__(self, master: Any, meta: dict[str, Any]) -> None:
-        super().__init__(master)
-        self.meta = meta
-        self.log_path = Path(str(meta.get("log_file_path", "")))
-        native_path = str(meta.get("native_engine_log_file_path", "") or "")
-        self.native_log_path = Path(native_path) if native_path else None
-
-        self.title(f"Log Viewer - {meta['test_name']}")
-        self.geometry("1000x760")
-        self.minsize(820, 600)
-        self.transient(master)
-        self.configure(fg_color=BG)
-        self.after(0, lambda: apply_windows_dark_title_bar(self))
-
-        self.grid_rowconfigure(2, weight=1)
-        self.grid_columnconfigure(0, weight=1)
-
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 12))
-        header.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(header, text=terminal_title(meta["test_name"]), font=ui_font(20, "semibold"), text_color=heading_color()).grid(row=0, column=0, sticky="w")
-        status = str(meta.get("status", "-"))
-        status_fg, status_bg = status_colors(status)
-        ctk.CTkLabel(
-            header,
-            text=status_tag(status),
-            font=ui_font(11, "semibold"),
-            text_color=status_fg,
-            fg_color=status_bg,
-            corner_radius=6,
-            height=22,
-        ).grid(row=0, column=1, sticky="w", padx=(12, 0))
-
-        details, details_body = build_panel(self)
-        details.grid(row=1, column=0, sticky="ew", padx=24)
-        details_body.grid_columnconfigure((0, 1, 2), weight=1, uniform="meta")
-        fields = [
-            ("Engine", self._format_engine_name(meta.get("engine_name", "-"))),
-            ("Runtime", format_duration(float(meta.get("duration_seconds", 0.0) or 0.0))),
-            ("Exit code", describe_exit_code(meta["exit_code"]) if isinstance(meta.get("exit_code"), int) else "-"),
-            ("Started", self._format_time(meta.get("started_at", "-"))),
-            ("Finished", self._format_time(meta.get("finished_at", "-"))),
-        ]
-        fields.extend((str(role), str(name)) for role, name in (meta.get("tested_hardware") or {}).items())
-        for index, (label, value) in enumerate(fields):
-            cell = ctk.CTkFrame(details_body, fg_color="transparent")
-            row, column = divmod(index, 3)
-            span = 2 if label == "Exit code" else 1
-            cell.grid(row=row, column=column, columnspan=span, sticky="ew", pady=(0, 10))
-            ctk.CTkLabel(cell, text=label.upper(), font=ui_font(10, "semibold"), text_color=TEXT_FAINT, anchor="w").grid(row=0, column=0, sticky="w")
-            ctk.CTkLabel(
-                cell,
-                text=value,
-                font=ui_font(13),
-                text_color=TEXT,
-                anchor="w",
-                justify="left",
-                wraplength=560 if span == 2 else 270,
-            ).grid(row=1, column=0, sticky="w")
-        # The PSU phase names both a CPU and a GPU, which takes the fields onto a third row.
-        next_row = math.ceil(len(fields) / 3)
-        if label_issues := [str(issue) for issue in meta.get("phase_issues") or []]:
-            issues_text = "\n".join(f"• {issue}" for issue in label_issues[:4])
-            if len(label_issues) > 4:
-                issues_text += f"\n• ... and {len(label_issues) - 4} more (see the end of the log)"
-            ctk.CTkLabel(
-                details_body,
-                text=issues_text,
-                font=ui_font(12),
-                text_color=DANGER,
-                anchor="w",
-                justify="left",
-                wraplength=900,
-            ).grid(row=next_row, column=0, columnspan=3, sticky="w", pady=(0, 10))
-            next_row += 1
-        if label_warnings := [str(warning) for warning in meta.get("phase_warnings") or []]:
-            warnings_text = "\n".join(f"• {warning}" for warning in label_warnings[:4])
-            if len(label_warnings) > 4:
-                warnings_text += f"\n• ... and {len(label_warnings) - 4} more (see the end of the log)"
-            ctk.CTkLabel(
-                details_body,
-                text=f"Worth checking (did not fail the test):\n{warnings_text}",
-                font=ui_font(12),
-                text_color=WARNING,
-                anchor="w",
-                justify="left",
-                wraplength=900,
-            ).grid(row=next_row, column=0, columnspan=3, sticky="w", pady=(0, 10))
-            next_row += 1
-        ctk.CTkLabel(details_body, text="COMMAND", font=ui_font(10, "semibold"), text_color=TEXT_FAINT, anchor="w").grid(
-            row=next_row, column=0, columnspan=3, sticky="w"
-        )
-        ctk.CTkLabel(
-            details_body,
-            text=self._format_command(meta.get("command_line", "-")),
-            font=mono_font(11),
-            text_color=TEXT_MUTED,
-            justify="left",
-            anchor="w",
-            wraplength=900,
-        ).grid(row=next_row + 1, column=0, columnspan=3, sticky="w")
-
-        self.textbox = ctk.CTkTextbox(
-            self,
-            fg_color=CONSOLE,
-            border_width=1,
-            border_color=BORDER,
-            text_color=TEXT,
-            font=mono_font(12),
-            corner_radius=RADIUS_LARGE,
-            wrap="none",
-            scrollbar_button_color=BORDER_STRONG,
-        )
-        self.textbox.grid(row=2, column=0, sticky="nsew", padx=24, pady=12)
-        self.textbox.tag_config("error", foreground=DANGER)
-        self.textbox.tag_config("warning", foreground=WARNING)
-        self.textbox.tag_config("note", foreground=TEXT_FAINT)
-        self._load_log()
-
-        actions = ctk.CTkFrame(self, fg_color="transparent")
-        actions.grid(row=3, column=0, sticky="ew", padx=24, pady=(0, 20))
-        actions.grid_columnconfigure(10, weight=1)
-        build_button(actions, "Copy log", command=self._copy_log, width=110).grid(row=0, column=0, padx=(0, 8))
-        build_button(actions, "Open log folder", command=self._open_folder, width=140).grid(row=0, column=1, padx=(0, 8))
-        if self.native_log_path is not None:
-            build_button(actions, "Open engine log", command=self._open_native_log, width=140).grid(row=0, column=2)
-        build_button(actions, "Close", role="primary", command=self.destroy, width=110).grid(row=0, column=11, sticky="e")
-
-        self.bind("<Escape>", lambda _event: self.destroy())
-        self.focus()
-
-
-    @staticmethod
-    def _format_engine_name(engine_name: Any) -> str:
-        value = str(engine_name or "-").strip()
-        if not value or value == "-":
-            return "-"
-        return Path(value).name or value
-
-    @staticmethod
-    def _format_time(value: Any) -> str:
-        text = str(value or "").strip()
-        if not text:
-            return "-"
-        try:
-            return datetime.fromisoformat(text).strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            return text
-
-    @staticmethod
-    def _format_command(command_line: Any) -> str:
-        text = str(command_line or "").strip()
-        if not text:
-            return "-"
-        text = re.sub(r'(?i)\s*logfile:(?:"[^"]*"|\S+)', "", text)
-        text = re.sub(r"[ \t]{2,}", " ", text)
-        text = re.sub(r"\s+\|\s+", " | ", text)
-        return text.strip() or "-"
-
-    def _load_log(self) -> None:
-        try:
-            with open(self.log_path, "r", encoding="utf-8", errors="replace") as handle:
-                content_lines = handle.readlines()
-        except OSError as exc:
-            content_lines = [f"Failed to load log file: {exc}"]
-
-        truncated_count = max(0, len(content_lines) - LOG_VIEWER_MAX_LINES)
-        if truncated_count:
-            content_lines = content_lines[-LOG_VIEWER_MAX_LINES:]
-
-        if not any(line.strip() for line in content_lines):
-            self.textbox.insert(
-                "end",
-                "This stress engine may not produce console output when it completes successfully without errors.",
-                "note",
-            )
-            self.textbox.configure(state="disabled")
-            return
-
-        test_key = str(self.meta.get("test_key") or self.log_path.stem.replace("_stdout", "").replace("_ycruncher", ""))
-
-        if truncated_count:
-            self.textbox.insert(
-                "end",
-                f"[{truncated_count} earlier lines omitted - use Open Log Folder for the full file]\n",
-                "note",
-            )
-
-        # Group consecutive lines with the same tag so the textbox gets few large inserts.
-        chunk: list[str] = []
-        chunk_tag: str | None = None
-        for line in content_lines:
-            text = line[len(STDERR_PREFIX):] if line.startswith(STDERR_PREFIX) else line
-            if text.startswith(WARNING_NOTE_PREFIX):
-                line_tag = "warning"
-            else:
-                line_tag = "error" if is_error_line(text, test_key) else None
-            if chunk and line_tag != chunk_tag:
-                self.textbox.insert("end", "".join(chunk), chunk_tag)
-                chunk = []
-            chunk_tag = line_tag
-            chunk.append(line)
-        if chunk:
-            self.textbox.insert("end", "".join(chunk), chunk_tag)
-
-        self.textbox.configure(state="disabled")
-
-    def _copy_log(self) -> None:
-        self.clipboard_clear()
-        self.clipboard_append(self.textbox.get("1.0", "end-1c"))
-
-    def _open_folder(self) -> None:
-        if self.log_path.parent.exists():
-            self._start_file(self.log_path.parent)
-
-    def _open_native_log(self) -> None:
-        if self.native_log_path is not None and self.native_log_path.exists():
-            self._start_file(self.native_log_path)
-
-    def _start_file(self, path: Path) -> None:
-        try:
-            os.startfile(path)
-        except (OSError, AttributeError) as exc:
-            AppMessageDialog(self, "Unable to open", f"Could not open {path}:\n{exc}", dialog_type="error").show()
-
-
-class TelemetrySettingsWindow(ctk.CTkToplevel):
-    def __init__(self, master: "StressTesterApp", review_notice: str | None = None) -> None:
-        super().__init__(master)
-        self.app = master
-        self.app.telemetry_window = self
-        self.title("Assign Sensors")
-        self.geometry("880x720")
-        self.minsize(760, 560)
-        self.transient(master)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.bind("<Escape>", lambda _event: self._on_close())
-        self.configure(fg_color=BG)
-        self.after(0, lambda: apply_windows_dark_title_bar(self))
-
-        self.mapping_vars: dict[str, ctk.StringVar] = {}
-        self.mapping_menus: dict[str, ctk.CTkOptionMenu] = {}
-        self.reading_labels: dict[str, ctk.CTkLabel] = {}
-        self._wrap_update_job: str | None = None
-
-        self.grid_rowconfigure(1, weight=1)
-        self.grid_columnconfigure(0, weight=1)
-        self.bind("<Configure>", self._on_window_configure)
-
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 12))
-        header.grid_columnconfigure(0, weight=1)
-        self.heading_label = ctk.CTkLabel(header, text=terminal_title("Assign Sensors"), font=ui_font(20, "semibold"), text_color=heading_color(), anchor="w")
-        self.heading_label.grid(row=0, column=0, sticky="w")
-        self.description_label = ctk.CTkLabel(
-            header,
-            text=SENSOR_WINDOW_DESCRIPTION,
-            font=ui_font(12),
-            text_color=TEXT_MUTED,
-            anchor="w",
-            justify="left",
-        )
-        self.description_label.grid(row=1, column=0, sticky="ew", pady=(2, 0))
-        self.status_label = ctk.CTkLabel(header, text="", font=ui_font(12), text_color=WARNING, anchor="w", justify="left")
-        self.status_label.grid(row=2, column=0, sticky="ew", pady=(10, 0))
-
-        mapping_frame = ctk.CTkScrollableFrame(
-            self,
-            fg_color=PANEL,
-            corner_radius=RADIUS_LARGE,
-            border_width=1,
-            border_color=BORDER,
-            scrollbar_button_color=BORDER_STRONG,
-            scrollbar_button_hover_color=TEXT_FAINT,
-        )
-        mapping_frame.grid(row=1, column=0, sticky="nsew", padx=24)
-        mapping_frame.grid_columnconfigure(0, weight=1)
-        for row_index, category in enumerate(TELEMETRY_CATEGORIES):
-            if row_index:
-                build_divider(mapping_frame).grid(row=row_index * 2 - 1, column=0, sticky="ew", padx=8)
-            row = ctk.CTkFrame(mapping_frame, fg_color="transparent")
-            row.grid(row=row_index * 2, column=0, sticky="ew", padx=8, pady=8)
-            row.grid_columnconfigure(0, weight=1)
-
-            ctk.CTkLabel(row, text=category.label, font=ui_font(14), text_color=TEXT, anchor="w").grid(row=0, column=0, sticky="w")
-            reading_label = ctk.CTkLabel(row, text="", font=mono_font(12), text_color=TEXT_FAINT, width=80, anchor="e")
-            reading_label.grid(row=0, column=1, sticky="e", padx=(12, 0))
-            self.reading_labels[category.key] = reading_label
-            var = ctk.StringVar(value=UNASSIGNED_SENSOR_OPTION)
-            menu = build_option_menu(
-                row,
-                variable=var,
-                values=[UNASSIGNED_SENSOR_OPTION],
-                width=420,
-                command=lambda _selected, category_key=category.key: self._on_mapping_changed(category_key),
-            )
-            menu.grid(row=0, column=2, sticky="e", padx=(16, 0))
-            self.mapping_vars[category.key] = var
-            self.mapping_menus[category.key] = menu
-
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=2, column=0, sticky="ew", padx=24, pady=(14, 20))
-        footer.grid_columnconfigure(10, weight=1)
-        build_button(footer, "Refresh sensors", command=self._refresh_sensors, width=140).grid(row=0, column=0, padx=(0, 8))
-        build_button(footer, "Auto-assign", command=self._auto_assign, width=120).grid(row=0, column=1, padx=(0, 8))
-        if self.app.pawnio_installer_path is not None:
-            build_button(footer, "Install PawnIO driver", role="danger", command=self._install_pawnio_driver, width=170).grid(row=0, column=2)
-        self.done_button = build_button(footer, "Done", role="primary", command=self._approve, width=110)
-        self.done_button.grid(row=0, column=11, sticky="e")
-
-        if review_notice is None:
-            self.app._refresh_telemetry_mapping_state(show_feedback=False, refresh_inventory=True)
-        else:
-            # The caller has just scanned and assigned; show that result as is.
-            self.apply_mapping_state()
-            self.set_review_notice(review_notice)
-        self.after(0, self._refresh_label_wraps)
-        self.focus()
-
-    def set_review_notice(self, notice: str) -> None:
-        """Turn the window into the review of an automatic assignment, approved with one click."""
-        self.title("Review Sensor Assignment")
-        self.heading_label.configure(text=terminal_title("Review Sensor Assignment"))
-        self.description_label.configure(text=f"{notice} {SENSOR_REVIEW_DESCRIPTION}", text_color=TEXT)
-        self.done_button.configure(text="Approve")
-        self.lift()
-        self.focus_force()
-        self._schedule_wrap_refresh()
-
-    def _on_window_configure(self, _event: Any) -> None:
-        self._schedule_wrap_refresh()
-
-    def _schedule_wrap_refresh(self) -> None:
-        if self._wrap_update_job is not None:
-            self.after_cancel(self._wrap_update_job)
-        self._wrap_update_job = self.after(40, self._refresh_label_wraps)
-
-    def _refresh_label_wraps(self) -> None:
-        self._wrap_update_job = None
-        if not self.winfo_exists():
-            return
-        self.update_idletasks()
-        wraplength = max(200, self.status_label.master.winfo_width() - 8)
-        for label in (self.description_label, self.status_label):
-            if label.winfo_exists():
-                label.configure(wraplength=wraplength)
-
-    def apply_mapping_state(self) -> None:
-        for category in TELEMETRY_CATEGORIES:
-            options = list(self.app.telemetry_sensor_choices.get(category.key, {UNASSIGNED_SENSOR_OPTION: None}).keys())
-            if not options:
-                options = [UNASSIGNED_SENSOR_OPTION]
-            self.mapping_menus[category.key].configure(values=options)
-            selected = self.app.telemetry_selected_labels.get(category.key, UNASSIGNED_SENSOR_OPTION)
-            if selected not in options:
-                selected = UNASSIGNED_SENSOR_OPTION
-            self.mapping_vars[category.key].set(selected)
-            self._show_reading(category, self.app.telemetry_sensor_choices.get(category.key, {}).get(selected))
-
-        self.status_label.configure(
-            text=self.app.telemetry_status_summary,
-            text_color=self.app.telemetry_status_color,
-        )
-        self._schedule_wrap_refresh()
-
-    def _show_reading(self, category: Any, sensor_id: str | None) -> None:
-        """Value the selected sensor read at the last scan, so a wrong pick stands out."""
-        sensor = next((item for item in self.app.telemetry_inventory if item.get("sensor_id") == sensor_id), None) if sensor_id else None
-        if sensor is None:
-            text, color = "", TEXT_FAINT
-        elif sensor.get("value") is None:
-            text, color = "no data", WARNING
-        else:
-            text, color = f"{sensor['value']:.0f}{SENSOR_READING_UNITS.get(category.sensor_type, '')}", ACCENT
-        self.reading_labels[category.key].configure(text=text, text_color=color)
-
-    def _refresh_sensors(self) -> None:
-        self.app._refresh_telemetry_mapping_state(show_feedback=True, refresh_inventory=True)
-
-    def _auto_assign(self) -> None:
-        self.app._apply_auto_assignment(keep_working=False)
-
-    def _install_pawnio_driver(self) -> None:
-        self.app._launch_pawnio_installer()
-
-    def _approve(self) -> None:
-        self.app._confirm_sensor_assignment()
-        self._on_close()
-
-    def _on_mapping_changed(self, category_key: str) -> None:
-        if category_key not in self.mapping_vars:
-            return
-        selected_labels = {
-            category.key: self.mapping_vars[category.key].get()
-            for category in TELEMETRY_CATEGORIES
-        }
-        mappings = self.app._collect_telemetry_mappings_from_labels(selected_labels)
-        self.app._save_telemetry_mappings(mappings)
-
-    def _on_close(self) -> None:
-        if self._wrap_update_job is not None:
-            self.after_cancel(self._wrap_update_job)
-            self._wrap_update_job = None
-        self.app.telemetry_window = None
-        self.destroy()
-
-
-class ThermalSettingsWindow(ctk.CTkToplevel):
-    def __init__(self, master: "StressTesterApp") -> None:
-        super().__init__(master)
-        self.app = master
-        self.app.thermal_window = self
-        self.title("Thermal Settings")
-        self.geometry("440x270")
-        self.resizable(False, False)
-        self.transient(master)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.bind("<Escape>", lambda _event: self._on_close())
-
-        self.cpu_limit_var = ctk.StringVar(value=str(self.app.settings.get("cpu_temp_limit_c", "")))
-        self.gpu_limit_var = ctk.StringVar(value=str(self.app.settings.get("gpu_temp_limit_c", "")))
-
-        content = _build_dialog_shell(self, "Thermal Settings", ACCENT)
-        ctk.CTkLabel(
-            content,
-            text="A running test is stopped when a temperature goes above its limit.",
-            font=ui_font(12),
-            text_color=TEXT_MUTED,
-            anchor="w",
-            justify="left",
-            wraplength=400,
-        ).grid(row=1, column=0, sticky="w", pady=(4, 14))
-
-        fields = ctk.CTkFrame(content, fg_color="transparent")
-        fields.grid(row=2, column=0, sticky="ew")
-        fields.grid_columnconfigure(0, weight=1)
-        for row, (label, variable, ceiling) in enumerate(
-            (("CPU limit", self.cpu_limit_var, CPU_TEMP_LIMIT_C), ("GPU limit", self.gpu_limit_var, GPU_TEMP_LIMIT_C))
-        ):
-            ctk.CTkLabel(fields, text=label, font=ui_font(13), text_color=TEXT, anchor="w").grid(row=row, column=0, sticky="w", pady=5)
-            build_entry(fields, variable, width=80).grid(row=row, column=1, pady=5)
-            ctk.CTkLabel(fields, text=f"°C   (max {ceiling:g})", font=ui_font(12), text_color=TEXT_FAINT, anchor="w").grid(
-                row=row, column=2, sticky="w", padx=(8, 0), pady=5
-            )
-
-        footer = ctk.CTkFrame(content, fg_color="transparent")
-        footer.grid(row=3, column=0, sticky="e", pady=(18, 0))
-        build_button(footer, "Cancel", role="secondary", width=100, command=self._on_close).grid(row=0, column=0)
-        build_button(footer, "Save", role="primary", width=100, command=self._save).grid(row=0, column=1, padx=(8, 0))
-
-        self.after(10, self._activate_modal)
-
-    def _activate_modal(self) -> None:
-        self.grab_set()
-        self.focus_force()
-
-    def _save(self) -> None:
-        try:
-            cpu_limit = float(self.cpu_limit_var.get().strip())
-            gpu_limit = float(self.gpu_limit_var.get().strip())
-        except ValueError:
-            self.app._show_error("Validation Error", "CPU and GPU thermal limits must be numeric values.")
-            return
-
-        if not (math.isfinite(cpu_limit) and math.isfinite(gpu_limit)) or cpu_limit <= 0 or gpu_limit <= 0:
-            self.app._show_error("Validation Error", "CPU and GPU thermal limits must be greater than zero.")
-            return
-
-        if cpu_limit > CPU_TEMP_LIMIT_C or gpu_limit > GPU_TEMP_LIMIT_C:
-            self.app._show_error(
-                "Validation Error",
-                f"Thermal limits cannot exceed the safety ceilings of {CPU_TEMP_LIMIT_C:g} C (CPU) and {GPU_TEMP_LIMIT_C:g} C (GPU).",
-            )
-            return
-
-        self.app.settings["cpu_temp_limit_c"] = cpu_limit
-        self.app.settings["gpu_temp_limit_c"] = gpu_limit
-        self.app.orchestrator.configure_thermal_limits(self.app.settings)
-        self.app.orchestrator.save_settings(self.app.settings)
-        self._on_close()
-
-    def _on_close(self) -> None:
-        self.app.thermal_window = None
-        self.destroy()
-
-
-class StressTesterApp(ctk.CTk):
+class StressTesterApp(QMainWindow):
     def __init__(self, root_path: Path) -> None:
+        orchestrator = StressOrchestrator(root_path)
+        settings = orchestrator.load_settings()
+        # The application has to exist before its first window, and takes the interface scale with it.
+        ensure_application(settings.get("ui_scaling") or 0.0)
         super().__init__()
         self.root_path = root_path
-        self.orchestrator = StressOrchestrator(root_path)
-        self.title("RWS Stress Tester")
-        self.geometry("1280x860")
-        self.minsize(1040, 700)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        if os.name == "nt":
-            self.after(0, lambda: self.state("zoomed"))
-        self.after(0, lambda: apply_windows_dark_title_bar(self))
+        self.orchestrator = orchestrator
+        self.setWindowTitle("RWS Stress Tester")
+        self.resize(1280, 860)
+        self.setMinimumSize(1040, 700)
 
-        self.settings = self.orchestrator.load_settings()
+        self.settings = settings
         apply_theme(self.settings.get("ui_theme") or DEFAULT_THEME)
-        self.configure(fg_color=BG)
         self.orchestrator.configure_thermal_limits(self.settings)
         self.presets = self.orchestrator.load_presets()
         self.current_summary: dict[str, Any] | None = None
 
-        self.test_vars: dict[str, ctk.BooleanVar] = {}
-        self.duration_vars: dict[str, ctk.StringVar] = {}
+        self.test_vars: dict[str, Var[bool]] = {}
+        self.duration_vars: dict[str, Var[str]] = {}
         self.phase_cards: dict[str, TestPhaseRow] = {}
-        self.telemetry_labels: dict[str, ctk.CTkLabel] = {}
-        self.telemetry_bars: dict[str, ctk.CTkProgressBar] = {}
-        self.telemetry_device_labels: dict[str, ctk.CTkLabel] = {}
+        # Routines of the CPU and RAM phases (their Advanced sections): the mode, and what Custom has
+        # ticked with which minutes. Kept here so the choices survive the screen being rebuilt.
+        self.routine_mode_vars: dict[str, Var[str]] = {}
+        self.routine_enabled_vars: dict[str, dict[str, Var[bool]]] = {}
+        self.routine_minutes_vars: dict[str, dict[str, Var[str]]] = {}
+        self.routine_panels: dict[str, RoutinePanel] = {}
+        self.advanced_open: dict[str, bool] = {}
+        self.cpu_core_list = cpu_cores()
+        self.core_options = [AUTO_CORE_OPTION, *(f"Core {core.index}" for core in self.cpu_core_list)]
+        self.single_core_var: Var[str] = Var(AUTO_CORE_OPTION)
+        self.core_turn_var: Var[str] = Var(AUTO_CORE_OPTION)
+        self.core_turn_var.watch(self._sync_cpu_routines)
+        # Core cycling's Cores: a check mark per core (CpuCore.index), all ticked to begin with.
+        self.cycle_core_vars: dict[int, Var[bool]] = {}
+        for core in self.cpu_core_list:
+            self.cycle_core_vars[core.index] = Var(True)
+            self.cycle_core_vars[core.index].watch(self._sync_cpu_routines)
+        self.core_checklist: CoreChecklist | None = None
+        self.telemetry_labels: dict[str, QLabel] = {}
+        self.telemetry_bars: dict[str, MeterBar] = {}
+        self.telemetry_device_labels: dict[str, QLabel] = {}
         self.telemetry_sensor_choices: dict[str, dict[str, str | None]] = {}
         self.telemetry_selected_labels: dict[str, str] = {
             category.key: UNASSIGNED_SENSOR_OPTION for category in TELEMETRY_CATEGORIES
         }
         self.telemetry_inventory: list[dict[str, Any]] = []
+        # Tones are colours by name (see ui_theme.TONES), so they hold for either skin.
         self.telemetry_status_summary = ""
-        self.telemetry_status_color = WARNING
+        self.telemetry_status_tone = "warning"
         self.telemetry_header_status_text = ""
-        self.telemetry_header_status_color = WARNING
+        self.telemetry_header_status_tone = "warning"
         self.telemetry_window: TelemetrySettingsWindow | None = None
         self.thermal_window: ThermalSettingsWindow | None = None
         self.pawnio_installer_path = self._find_pawnio_installer()
         self.pawnio_status: dict[str, Any] = {"is_installed": None, "is_running": None, "version": "", "error": ""}
         self._pawnio_prompted_this_launch = False
-        self._pawnio_watch_job: str | None = None
+        self._pawnio_watch_pending = False
+        self._setup_ready = False
+        self._close_without_asking = False
         self.default_phase_duration_minutes = "5"
-        
+
         self.default_ram_fill_percent = f"{RAM_FILL_PERCENT:g}"
         self.default_ram_safety_margin_gb = f"{RAM_SAFETY_MARGIN_GB:.1f}"
         self.default_gpu_resolution = "1280x720"
-        self.ram_fill_var = ctk.StringVar(value=self.default_ram_fill_percent)
-        self.ram_margin_var = ctk.StringVar(value=self.default_ram_safety_margin_gb)
-        self.gpu_res_var = ctk.StringVar(value=self.default_gpu_resolution)
+        self.ram_fill_var: Var[str] = Var(self.default_ram_fill_percent)
+        self.ram_margin_var: Var[str] = Var(self.default_ram_safety_margin_gb)
+        self.gpu_res_var: Var[str] = Var(self.default_gpu_resolution)
         self.detected_vram_gb = detect_vram_gb()
         self.vram_size_options = [str(size) for size in FURMARK_VRAM_TEST_SIZES_GB]
         self.default_vram_gb = str(recommended_vram_test_gb(self.detected_vram_gb))
-        self.vram_gb_var = ctk.StringVar(value=self.default_vram_gb)
+        self.vram_gb_var: Var[str] = Var(self.default_vram_gb)
 
-        drive_options = [p.device for p in psutil.disk_partitions(all=False) if p.fstype]
-        default_drive = drive_options[0] if drive_options else "C:\\"
-        self.default_target_drive = default_drive
-        self.target_drive_var = ctk.StringVar(value=self.default_target_drive)
+        # Storage phases test the chosen drive ("C:\\" first).
+        drive_options = [location.mountpoint for location in storage_locations()]
+        self.default_target_drive = drive_options[0] if drive_options else "C:\\"
+        self.target_drive_var: Var[str] = Var(self.default_target_drive)
         self.drive_options = drive_options if drive_options else ["C:\\"]
+
+        # Presets and the certificate.
+        self.preset_var: Var[str] = Var("Custom")
+        self.logo_var: Var[str] = Var(self.settings.get("logo_path", ""))
+        self.generate_report_var: Var[bool] = Var(True)
+        self.include_customer_name_var: Var[bool] = Var(bool(self.settings.get("include_customer_name", False)))
+        self.customer_name_var: Var[str] = Var(self.settings.get("customer_name", ""))
+        self.include_machine_name_var: Var[bool] = Var(bool(self.settings.get("include_machine_name", False)))
+        self.certificate_machine_name_var: Var[str] = Var(self.settings.get("certificate_machine_name", ""))
+        self.event_log_warnings_var: Var[bool] = Var(bool(self.settings.get("event_log_warnings", True)))
 
         self.completed_logs_data: list[dict[str, Any]] = []
 
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
         self._build_shell()
         self._load_presets_into_menu()
         self._refresh_telemetry_mapping_state(show_feedback=False, refresh_inventory=True, prompt_for_pawnio=False)
-        self._show_crash_recovery_if_needed()
-        self.after(150, self._run_startup_sensor_checks)
-        self.after(250, self._drain_events)
+        # Once the window is up: what the last run left behind, then the sensors.
+        after(150, self, self._run_startup_checks)
+        self._event_pump = QTimer(self)
+        self._event_pump.setInterval(EVENT_PUMP_INTERVAL_MS)
+        self._event_pump.timeout.connect(self._drain_events)
+        self._event_pump.start()
 
     def _build_shell(self) -> None:
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-        self.setup_frame = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
-        self.dashboard_frame = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
-        self.setup_frame.grid(row=0, column=0, sticky="nsew")
-        self.dashboard_frame.grid(row=0, column=0, sticky="nsew")
+        self.setup_frame = self._build_setup_screen()
+        self.dashboard_frame = self._build_dashboard_screen()
+        self.stack.addWidget(self.setup_frame)
+        self.stack.addWidget(self.dashboard_frame)
+        self._show_screen(self.setup_frame)
 
-        self._build_setup_screen()
-        self._build_dashboard_screen()
-        self.dashboard_frame.grid_remove()
+    def _show_screen(self, screen: QWidget) -> None:
+        self.stack.setCurrentWidget(screen)
+        # The keyboard focus starts on the screen itself, so no button is framed before Tab is used.
+        screen.setFocus()
 
-    def _build_setup_screen(self) -> None:
-        frame = self.setup_frame
-        frame.grid_columnconfigure(0, weight=1)
-        frame.grid_rowconfigure(1, weight=1)
+    def _build_setup_screen(self) -> QWidget:
+        self._setup_ready = False
+        terminal = theme.terminal_style()
+        screen = QWidget()
+        outer = QVBoxLayout(screen)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
         # ---- Header: app name, sensor status, settings buttons
-        header = ctk.CTkFrame(frame, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=28, pady=(20, 14))
-        header.grid_columnconfigure(1, weight=1)
-        brand = ctk.CTkFrame(header, fg_color="transparent")
-        brand.grid(row=0, column=0, sticky="w")
-        brand_font = ui_font(24, "bold") if TERMINAL_STYLE else ui_font(22, "semibold")
-        ctk.CTkLabel(brand, text=display_case("RWS Stress Tester"), font=brand_font, text_color=heading_color(), anchor="w").grid(
-            row=0, column=0, sticky="w"
-        )
-        ctk.CTkLabel(
-            brand,
-            text="hardware stability diagnostics" if TERMINAL_STYLE else "Hardware stability diagnostics",
-            font=ui_font(12),
-            text_color=TEXT_MUTED,
-            anchor="w",
-        ).grid(row=1, column=0, columnspan=2, sticky="w")
-        if TERMINAL_STYLE:
-            self.cursor_label = ctk.CTkLabel(brand, text="_", font=brand_font, text_color=ACCENT, anchor="w", width=16)
-            self.cursor_label.grid(row=0, column=1, sticky="w")
-            self._blink_cursor(self.cursor_label)
-        self.telemetry_header_status_label = ctk.CTkLabel(header, text="", font=ui_font(12), text_color=WARNING, anchor="e")
-        self.telemetry_header_status_label.grid(row=0, column=1, sticky="e", padx=(12, 14))
-        self.theme_switch = ctk.CTkSegmentedButton(
-            header,
-            values=list(THEME_LABELS.values()),
-            command=self._on_theme_selected,
-            height=34,
-            corner_radius=RADIUS,
-            font=ui_font(12),
-            fg_color=CARD,
-            selected_color=BORDER_STRONG,
-            selected_hover_color=BORDER_STRONG,
-            unselected_color=CARD,
-            unselected_hover_color=CARD_HOVER,
-            text_color=TEXT,
-        )
-        self.theme_switch.set(THEME_LABELS[CURRENT_THEME])
-        self.theme_switch.grid(row=0, column=2, padx=(0, 14))
-        build_button(header, "Thermal settings", command=self._open_thermal_settings, width=140).grid(row=0, column=3, padx=(0, 8))
-        build_button(header, "Assign sensors", command=self._open_telemetry_settings, width=140).grid(row=0, column=4)
+        header = QHBoxLayout()
+        header.setContentsMargins(28, 20, 28, 14)
+        header.setSpacing(0)
+        brand = QVBoxLayout()
+        brand.setSpacing(0)
+        brand_size, brand_weight = (24, "bold") if terminal else (22, "semibold")
+        name_row = QHBoxLayout()
+        name_row.setSpacing(0)
+        name_row.addWidget(build_label(display_case("RWS Stress Tester"), brand_size, brand_weight, heading_tone()))
+        if terminal:
+            cursor = build_label("_", brand_size, brand_weight, "accent")
+            cursor.setFixedWidth(cursor.fontMetrics().horizontalAdvance("_") + 2)
+            name_row.addWidget(cursor)
+            self._blink_cursor(cursor)
+        name_row.addStretch(1)
+        brand.addLayout(name_row)
+        brand.addWidget(build_label("hardware stability diagnostics" if terminal else "Hardware stability diagnostics", 12, tone="muted"))
+        header.addLayout(brand)
+        header.addStretch(1)
+        self.telemetry_header_status_label = build_label("", 12, tone="warning", align=RIGHT)
+        header.addWidget(self.telemetry_header_status_label)
+        header.addSpacing(14)
+        self.theme_switch = SegmentedButton(list(THEME_LABELS.values()), height=34)
+        self.theme_switch.set(THEME_LABELS[current_theme()])
+        self.theme_switch.picked.connect(self._on_theme_selected)
+        header.addWidget(self.theme_switch)
+        header.addSpacing(14)
+        header.addWidget(build_button("Thermal settings", command=self._open_thermal_settings, width=140))
+        header.addSpacing(8)
+        header.addWidget(build_button("Assign sensors", command=self._open_telemetry_settings, width=140))
+        outer.addLayout(header)
 
-        content = ctk.CTkScrollableFrame(
-            frame,
-            fg_color=BG,
-            corner_radius=0,
-            scrollbar_button_color=BORDER_STRONG,
-            scrollbar_button_hover_color=TEXT_FAINT,
-        )
-        content.grid(row=1, column=0, sticky="nsew", padx=(16, 4), pady=(0, 16))
-        content.grid_columnconfigure(0, weight=3, uniform="setup")
-        content.grid_columnconfigure(1, weight=2, uniform="setup")
+        content = QWidget()
+        columns = QHBoxLayout(content)
+        columns.setContentsMargins(28, 0, 16, 16)
+        columns.setSpacing(16)
+        outer.addWidget(build_scroll_area(content), 1)
 
         # ---- Left: test phases
-        def phase_actions(panel_header: Any) -> None:
-            self.selection_summary_label = ctk.CTkLabel(panel_header, text="", font=ui_font(12), text_color=TEXT_MUTED)
-            self.selection_summary_label.grid(row=0, column=1, sticky="e")
-
-        phases_panel, phases_body = build_panel(content, "Test phases", "Phases run in this order. Switch on the ones to run and set their duration.", actions=phase_actions)
-        phases_panel.grid(row=0, column=0, sticky="nsew", padx=(12, 8), pady=0)
-        phases_body.grid_columnconfigure(0, weight=1)
+        phases_panel = Panel("Test phases", "Phases run in this order. Switch on the ones to run and set their duration.")
+        self.selection_summary_label = build_label("", 12, tone="muted")
+        phases_panel.header.addWidget(self.selection_summary_label)
+        phases_body = QVBoxLayout(phases_panel.body)
+        phases_body.setContentsMargins(0, 0, 0, 0)
+        phases_body.setSpacing(4)
+        columns.addWidget(phases_panel, 3)
 
         test_rows = [
             ("cpu", "CPU", "y-cruncher · cores, boost clocks and voltage", None),
@@ -1868,28 +781,37 @@ class StressTesterApp(ctk.CTk):
             ("psu", "PSU", "y-cruncher + FurMark · combined peak power", None),
         ]
         self.phase_cards.clear()
-        for index, (key, title, description, extra) in enumerate(test_rows):
+        self.routine_panels.clear()
+        for key, title, description, extra in test_rows:
             if key not in self.test_vars:  # kept when the screen is rebuilt for another theme
-                self.test_vars[key] = ctk.BooleanVar(value=False)
-                self.duration_vars[key] = ctk.StringVar(value=self.default_phase_duration_minutes)
-                self.test_vars[key].trace_add("write", lambda *_args: self._refresh_selection_summary())
-                self.duration_vars[key].trace_add("write", lambda *_args: self._refresh_selection_summary())
-            row = TestPhaseRow(phases_body, title, description, self.test_vars[key], self.duration_vars[key], extra)
-            row.grid(row=index, column=0, sticky="ew", pady=2)
+                self.test_vars[key] = Var(False)
+                self.duration_vars[key] = Var(self.default_phase_duration_minutes)
+                self.test_vars[key].watch(self._refresh_selection_summary)
+                self.duration_vars[key].watch(lambda phase=key: self._on_duration_changed(phase))
+                if key in ROUTINES:
+                    self._create_routine_vars(key)
+            row = TestPhaseRow(
+                title, description, self.test_vars[key], self.duration_vars[key], extra,
+                advanced=(lambda phase=key: self._build_routine_panel(phase)) if key in ROUTINES else None,
+                advanced_open=self.advanced_open.get(key, False),
+                on_advanced_toggle=lambda is_open, phase=key: self.advanced_open.__setitem__(phase, is_open),
+            )
+            phases_body.addWidget(row)
             self.phase_cards[key] = row
+        phases_body.addStretch(1)
 
         # ---- Right: presets, certificate, start
-        side = ctk.CTkFrame(content, fg_color="transparent")
-        side.grid(row=0, column=1, sticky="nsew", padx=(8, 12))
-        side.grid_columnconfigure(0, weight=1)
+        side = QVBoxLayout()
+        side.setSpacing(16)
+        columns.addLayout(side, 2)
 
-        preset_panel, preset_body = build_panel(side, "Presets")
-        preset_panel.grid(row=0, column=0, sticky="ew")
-        preset_body.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="presetbuttons")
-        if not hasattr(self, "preset_var"):
-            self.preset_var = ctk.StringVar(value="Custom")
-        self.preset_menu = build_option_menu(preset_body, variable=self.preset_var, values=["Custom"], command=self._apply_preset, width=200)
-        self.preset_menu.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 10))
+        preset_panel = Panel("Presets")
+        preset_body = QGridLayout(preset_panel.body)
+        preset_body.setContentsMargins(0, 0, 0, 0)
+        preset_body.setHorizontalSpacing(8)
+        preset_body.setVerticalSpacing(10)
+        self.preset_menu = OptionMenu(self.preset_var, ["Custom"], width=200, command=self._apply_preset, expand=True)
+        preset_body.addWidget(self.preset_menu, 0, 0, 1, 4)
         for column, (label, command) in enumerate(
             (
                 ("Save as", self._save_preset),
@@ -1898,92 +820,90 @@ class StressTesterApp(ctk.CTk):
                 ("Reset", self._reset_test_settings),
             )
         ):
-            build_button(preset_body, label, command=command, width=60, height=30).grid(
-                row=1, column=column, sticky="ew", padx=(0 if column == 0 else 4, 0 if column == 3 else 4)
-            )
+            preset_body.addWidget(build_button(label, command=command, width=60, height=30, expand=True), 1, column)
+            preset_body.setColumnStretch(column, 1)
+        side.addWidget(preset_panel)
 
-        certificate_panel, certificate_body = build_panel(side, "Certificate")
-        certificate_panel.grid(row=1, column=0, sticky="ew", pady=(16, 0))
-        certificate_body.grid_columnconfigure(1, weight=1)
-        if not hasattr(self, "logo_var"):
-            self.logo_var = ctk.StringVar(value=self.settings.get("logo_path", ""))
-            self.generate_report_var = ctk.BooleanVar(value=True)
-            self.include_customer_name_var = ctk.BooleanVar(value=bool(self.settings.get("include_customer_name", False)))
-            self.customer_name_var = ctk.StringVar(value=self.settings.get("customer_name", ""))
-            self.include_machine_name_var = ctk.BooleanVar(value=bool(self.settings.get("include_machine_name", False)))
-            self.certificate_machine_name_var = ctk.StringVar(value=self.settings.get("certificate_machine_name", ""))
-
-        build_checkbox(certificate_body, "Create PDF certificate", self.generate_report_var).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12)
-        )
-        ctk.CTkLabel(certificate_body, text="Logo", font=ui_font(13), text_color=TEXT_MUTED, anchor="w").grid(row=1, column=0, sticky="w", pady=4)
-        self.logo_entry = build_entry(certificate_body, self.logo_var, width=160, justify="left")
-        self.logo_entry.grid(row=1, column=1, sticky="ew", padx=(12, 8), pady=4)
-        build_button(certificate_body, "Browse", command=self._pick_logo, width=76, height=32).grid(row=1, column=2, pady=4)
-
-        build_checkbox(certificate_body, "Customer", self.include_customer_name_var, command=self._sync_certificate_field_states).grid(
-            row=2, column=0, sticky="w", pady=4
-        )
-        self.customer_name_entry = build_entry(certificate_body, self.customer_name_var, width=160, justify="left")
-        self.customer_name_entry.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(12, 0), pady=4)
-        build_checkbox(certificate_body, "Machine", self.include_machine_name_var, command=self._sync_certificate_field_states).grid(
-            row=3, column=0, sticky="w", pady=4
-        )
-        self.certificate_machine_name_entry = build_entry(certificate_body, self.certificate_machine_name_var, width=160, justify="left")
-        self.certificate_machine_name_entry.grid(row=3, column=1, columnspan=2, sticky="ew", padx=(12, 0), pady=4)
+        certificate_panel = Panel("Certificate")
+        certificate_body = QGridLayout(certificate_panel.body)
+        certificate_body.setContentsMargins(0, 0, 0, 0)
+        certificate_body.setHorizontalSpacing(12)
+        certificate_body.setVerticalSpacing(8)
+        certificate_body.setColumnStretch(1, 1)
+        certificate_body.addWidget(CheckBox("Create PDF certificate", self.generate_report_var), 0, 0, 1, 3)
+        certificate_body.setRowMinimumHeight(0, 30)
+        certificate_body.addWidget(build_label("Logo", 13, tone="muted"), 1, 0)
+        self.logo_entry = build_entry(self.logo_var, width=160, align=LEFT, expand=True)
+        certificate_body.addWidget(self.logo_entry, 1, 1)
+        certificate_body.addWidget(build_button("Browse", command=self._pick_logo, width=76, height=32), 1, 2)
+        certificate_body.addWidget(CheckBox("Customer", self.include_customer_name_var), 2, 0)
+        self.customer_name_entry = build_entry(self.customer_name_var, width=160, align=LEFT, expand=True)
+        certificate_body.addWidget(self.customer_name_entry, 2, 1, 1, 2)
+        certificate_body.addWidget(CheckBox("Machine", self.include_machine_name_var), 3, 0)
+        self.certificate_machine_name_entry = build_entry(self.certificate_machine_name_var, width=160, align=LEFT, expand=True)
+        certificate_body.addWidget(self.certificate_machine_name_entry, 3, 1, 1, 2)
+        # A name can be typed only while its box is ticked.
+        self.include_customer_name_var.watch(self._sync_certificate_field_states, owner=self.customer_name_entry)
+        self.include_machine_name_var.watch(self._sync_certificate_field_states, owner=self.certificate_machine_name_entry)
         self._sync_certificate_field_states()
+        side.addWidget(certificate_panel)
 
-        event_log_panel, event_log_body = build_panel(side, "Windows event log")
-        event_log_panel.grid(row=2, column=0, sticky="ew", pady=(16, 0))
-        event_log_body.grid_columnconfigure(0, weight=1)
-        if not hasattr(self, "event_log_warnings_var"):
-            self.event_log_warnings_var = ctk.BooleanVar(value=bool(self.settings.get("event_log_warnings", True)))
-        build_checkbox(
-            event_log_body, "Show warnings worth checking", self.event_log_warnings_var, command=self._save_event_log_setting
-        ).grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(
-            event_log_body,
-            text=(
+        event_log_panel = Panel("Windows event log")
+        event_log_body = QVBoxLayout(event_log_panel.body)
+        event_log_body.setContentsMargins(0, 0, 0, 0)
+        event_log_body.setSpacing(8)
+        event_log_body.addWidget(CheckBox("Show warnings worth checking", self.event_log_warnings_var, command=self._save_event_log_setting))
+        event_log_body.addWidget(
+            build_label(
                 "Corrected hardware errors, driver and storage events are shown in yellow in the console and "
                 "logs. They are not failures and do not affect the result or the certificate. Uncorrected "
-                "hardware errors and GPU driver resets always fail the test."
-            ),
-            font=ui_font(12),
-            text_color=TEXT_MUTED,
-            anchor="w",
-            justify="left",
-            wraplength=320,
-        ).grid(row=1, column=0, sticky="w", pady=(8, 0))
-
-        start_panel, start_body = build_panel(side)
-        start_panel.grid(row=3, column=0, sticky="ew", pady=(16, 0))
-        start_body.grid_columnconfigure(0, weight=1)
-        self.start_summary_label = ctk.CTkLabel(start_body, text="", font=ui_font(13), text_color=TEXT_MUTED, anchor="w", justify="left")
-        self.start_summary_label.grid(row=0, column=0, sticky="w", pady=(0, 12))
-        self.start_button = build_button(
-            start_body,
-            "> START DIAGNOSTICS" if TERMINAL_STYLE else "Start diagnostics",
-            role="primary",
-            command=self._start_diagnostics,
-            height=46,
-            font=ui_font(15, "semibold"),
+                "hardware errors and GPU driver resets always fail the test.",
+                12,
+                tone="muted",
+                wrap=True,
+            )
         )
-        self.start_button.grid(row=1, column=0, sticky="ew")
+        side.addWidget(event_log_panel)
+
+        start_panel = Panel()
+        start_body = QVBoxLayout(start_panel.body)
+        start_body.setContentsMargins(0, 0, 0, 0)
+        start_body.setSpacing(12)
+        self.start_summary_label = build_label("", 13, tone="muted")
+        start_body.addWidget(self.start_summary_label)
+        self.start_button = build_button(
+            "> START DIAGNOSTICS" if terminal else "Start diagnostics",
+            "primary",
+            self._start_diagnostics,
+            height=46,
+            font=theme.ui_font(15, "semibold"),
+            expand=True,
+        )
+        start_body.addWidget(self.start_button)
+        side.addWidget(start_panel)
+        side.addStretch(1)
+
+        # Last, once everything they update exists: the rows of phases with chosen routines.
+        self._setup_ready = True
+        for key in self.routine_panels:
+            self._sync_routines(key)
         self._refresh_selection_summary()
+        return screen
 
     def _on_theme_selected(self, label: str) -> None:
         name = next((key for key, value in THEME_LABELS.items() if value == label), DEFAULT_THEME)
-        if name != CURRENT_THEME:
-            self._set_theme(name)
+        if name != current_theme():
+            # Not from inside the click: the switch is part of the screen that gets rebuilt.
+            after(0, self, lambda: self._set_theme(name))
 
     def _set_theme(self, name: str) -> None:
         """Rebuild both screens in another skin. Form values, completed logs and console output are kept."""
         if self.orchestrator.is_session_running():
-            self.theme_switch.set(THEME_LABELS[CURRENT_THEME])
+            self.theme_switch.set(THEME_LABELS[current_theme()])
             return
-        for window in (self.telemetry_window, self.thermal_window):
-            if window is not None and window.winfo_exists():
-                window.destroy()
+        self.close_core_checklist()
+        for window in self.findChildren(QDialog):
+            window.close()  # their titles and fonts are the old skin's
         self.telemetry_window = None
         self.thermal_window = None
 
@@ -1993,41 +913,191 @@ class StressTesterApp(ctk.CTk):
         except OSError:
             pass  # the skin still changes for this session
 
-        console_text = self.console.get("1.0", "end-1c")
-        showing_dashboard = self.dashboard_frame.winfo_ismapped()
-        self.setup_frame.destroy()
-        self.dashboard_frame.destroy()
+        console_text = self.console.toPlainText()
+        showing_dashboard = self.stack.currentWidget() is self.dashboard_frame
+        for screen in (self.setup_frame, self.dashboard_frame):
+            self.stack.removeWidget(screen)
+            screen.deleteLater()
+        # Delete them now rather than on the next turn of the event loop: their widgets listen to
+        # the form's values, and must not hear the changes made while the new screens are built.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.telemetry_labels.clear()
         self.telemetry_bars.clear()
         self.telemetry_device_labels.clear()
-        self.configure(fg_color=BG)
         self._build_shell()
         self._load_presets_into_menu()
         self._apply_telemetry_state_to_ui()
         if console_text.strip():
-            self.console.configure(state="normal")
-            self.console.insert("end", console_text + "\n")
-            self.console.configure(state="disabled")
+            self.console.setPlainText(console_text)
+            self._scroll_console_to_end()
         if showing_dashboard:
-            self.setup_frame.grid_remove()
-            self.dashboard_frame.grid()
+            self._show_screen(self.dashboard_frame)
 
-    def _blink_cursor(self, cursor: ctk.CTkLabel) -> None:
-        if not cursor.winfo_exists():
-            return  # rebuilt for another theme
-        cursor.configure(text=" " if cursor.cget("text") == "_" else "_")
-        self._cursor_job = self.after(530, lambda: self._blink_cursor(cursor))
+    def _blink_cursor(self, cursor: QLabel) -> None:
+        timer = QTimer(cursor)  # stops with the label, when the screen is rebuilt for another theme
+        timer.timeout.connect(lambda: cursor.setText(" " if cursor.text() == "_" else "_"))
+        timer.start(530)
 
-    def destroy(self) -> None:
-        if getattr(self, "_cursor_job", None):
-            self.after_cancel(self._cursor_job)
-        if getattr(self, "_pawnio_watch_job", None):
-            self.after_cancel(self._pawnio_watch_job)
-        super().destroy()
+    def _build_routine_panel(self, phase: str) -> RoutinePanel:
+        self.routine_panels[phase] = RoutinePanel(self, phase)
+        return self.routine_panels[phase]
+
+    def _create_routine_vars(self, phase: str) -> None:
+        self.routine_mode_vars[phase] = Var(ROUTINES_AUTOMATIC)
+        self.routine_mode_vars[phase].watch(lambda: self._on_routine_mode_changed(phase))
+        self.routine_enabled_vars[phase] = {}
+        self.routine_minutes_vars[phase] = {}
+        for routine in ROUTINES[phase]:
+            enabled: Var[bool] = Var(False)
+            minutes: Var[str] = Var(self.default_phase_duration_minutes)
+            enabled.watch(lambda: self._sync_routines(phase))
+            minutes.watch(lambda: self._sync_routines(phase))
+            self.routine_enabled_vars[phase][routine.key] = enabled
+            self.routine_minutes_vars[phase][routine.key] = minutes
+
+    def custom_routine_minutes(self, phase: str) -> int:
+        """Minutes the ticked routines of a phase add up to (those without a valid time count as none)."""
+        return sum(
+            self._parse_duration_minutes(self.routine_minutes_vars[phase][key].get()) or 0
+            for key, enabled in self.routine_enabled_vars[phase].items()
+            if enabled.get()
+        )
+
+    def open_core_checklist(self, anchor: QWidget) -> None:
+        self.close_core_checklist()
+        self.core_checklist = CoreChecklist(self, anchor)
+        self.core_checklist.show()
+
+    def close_core_checklist(self) -> None:
+        checklist, self.core_checklist = self.core_checklist, None
+        if alive(checklist):
+            checklist.close()
+
+    def _cycle_cores(self) -> tuple[int, ...] | None | str:
+        """Core cycling's Cores: None while every core is ticked, the ticked ones, or what is wrong."""
+        ticked = tuple(index for index, variable in self.cycle_core_vars.items() if variable.get())
+        if not ticked:
+            return "tick at least one core under Cores"
+        return None if len(ticked) == len(self.cycle_core_vars) else ticked
+
+    def cycle_cores_text(self) -> str:
+        """What the Cores button says: All, the ticked cores, or how many when the list gets long."""
+        ticked = self._cycle_cores()
+        if ticked is None:
+            return ALL_CORES_OPTION
+        if isinstance(ticked, str):
+            return "None"
+        text = format_core_list(ticked)
+        return text if len(text) <= 12 else f"{len(ticked)} of {len(self.cycle_core_vars)}"
+
+    def _core_turn_seconds(self) -> int | None | str:
+        """Core cycling's Per core field: None for Auto, the seconds, or what is wrong with it."""
+        text = self.core_turn_var.get().strip()
+        if not text or text.lower() == AUTO_CORE_OPTION.lower():
+            return None
+        try:
+            seconds = int(text.lower().removesuffix("s").strip())
+        except ValueError:
+            return f"Per core must be {AUTO_CORE_OPTION} or a whole number of seconds"
+        if seconds < CORE_SLICE_MIN_SECONDS:
+            return f"Per core must be at least {CORE_SLICE_MIN_SECONDS} seconds"
+        return seconds
+
+    def core_cycle_outline(self) -> str:
+        """What Core cycling's minutes and Per core come to on this processor, in a few words."""
+        ticked = self._cycle_cores()
+        if isinstance(ticked, str):
+            return ticked
+        cores = len(self.cpu_core_list) if ticked is None else len(ticked)
+        minutes = self._parse_duration_minutes(self.routine_minutes_vars["cpu"][CORE_CYCLE].get())
+        turn = self._core_turn_seconds()
+        if isinstance(turn, str):
+            return turn
+        if not minutes or cores < 1:
+            return "set its minutes"
+        named = f"{cores} core{'s' if cores != 1 else ''}"
+        if minutes < core_cycle_min_minutes(cores, turn):
+            return f"needs at least {core_cycle_min_minutes(cores, turn)} min for {named} at {turn or CORE_SLICE_MIN_SECONDS} s each"
+        slices = core_cycle_slices(minutes * 60, cores, turn)
+        rounds = len(slices) / cores
+        outline = f"{named if ticked is None else f'{named} of {len(self.cpu_core_list)}'}, {format_duration(slices[0])} each"
+        if rounds == 1:
+            return outline
+        return f"{outline}, {rounds:g} rounds" if rounds == int(rounds) else f"{outline}, {len(slices)} turns ({rounds:.1f} rounds)"
+
+    def _on_routine_mode_changed(self, phase: str) -> None:
+        custom = self.routine_mode_vars[phase].get() == ROUTINES_CUSTOM
+        if custom and not any(enabled.get() for enabled in self.routine_enabled_vars[phase].values()):
+            # Start from what Automatic would run in the phase's time, then let the operator change it.
+            minutes = self._parse_duration_minutes(self.duration_vars[phase].get()) or int(self.default_phase_duration_minutes)
+            for key, share in default_custom_minutes(phase, minutes, len(self.cpu_core_list)).items():
+                self.routine_minutes_vars[phase][key].set(str(share))
+                self.routine_enabled_vars[phase][key].set(True)
+        self._sync_routines(phase)
+
+    def _on_duration_changed(self, phase: str) -> None:
+        if phase in self.routine_panels and self.routine_mode_vars[phase].get() != ROUTINES_CUSTOM:
+            self.routine_panels[phase].refresh()  # Automatic shows what fits the new time
+        self._refresh_selection_summary()
+
+    def _sync_cpu_routines(self) -> None:
+        """After a change to Core cycling's cores or its time per core."""
+        if "cpu" in self.routine_mode_vars:
+            self._sync_routines("cpu")
+
+    def _sync_routines(self, phase: str) -> None:
+        """After a change to a phase's routines: its minutes follow a custom selection, and the row and
+        the routine list show the current state."""
+        if not self._setup_ready:
+            return  # the screen is being built; it syncs every phase when it is done
+        custom = self.routine_mode_vars[phase].get() == ROUTINES_CUSTOM
+        if custom:
+            total = str(self.custom_routine_minutes(phase))
+            if self.duration_vars[phase].get() != total:
+                self.duration_vars[phase].set(total)
+        if phase in self.phase_cards:
+            count = sum(1 for enabled in self.routine_enabled_vars[phase].values() if enabled.get())
+            note = f"custom: {count} routine{'s' if count != 1 else ''} chosen under Advanced"
+            self.phase_cards[phase].set_duration_locked(custom, note)
+        if phase in self.routine_panels:
+            self.routine_panels[phase].refresh()
+        self._refresh_selection_summary()
+
+    def _collect_routines(self, phase: str) -> list[RoutineSelection] | str:
+        """The custom selection of a phase, or the reason it cannot run."""
+        selections: list[RoutineSelection] = []
+        for routine in ROUTINES[phase]:
+            if not self.routine_enabled_vars[phase][routine.key].get():
+                continue
+            minutes = self._parse_duration_minutes(self.routine_minutes_vars[phase][routine.key].get())
+            if minutes is None:
+                return f"{routine.title} needs a whole number of minutes greater than zero"
+            core = None
+            if routine.load == SINGLE_CORE and self.single_core_var.get() != AUTO_CORE_OPTION:
+                try:
+                    core = int(self.single_core_var.get().split()[-1])
+                except ValueError:
+                    core = None
+            turn = None
+            cycled = None
+            if routine.load == CORE_CYCLE:
+                turn = self._core_turn_seconds()
+                cycled = self._cycle_cores()
+                for problem in (cycled, turn):
+                    if isinstance(problem, str):
+                        return f"{routine.title}: {problem}"
+            selections.append(RoutineSelection(routine.key, minutes, core, turn, cycled))
+        if not selections:
+            return "tick at least one routine under Advanced, or switch its routines to Automatic"
+        try:
+            check_selection(phase, selections, len(self.cpu_core_list))
+        except ValueError as exc:
+            return str(exc)
+        return selections
 
     def _refresh_selection_summary(self) -> None:
-        if not hasattr(self, "start_summary_label"):
-            return
+        if not self._setup_ready:
+            return  # the screen is being built (or rebuilt for a theme): the labels come last
         selected = [key for key, var in self.test_vars.items() if var.get()]
         minutes = 0
         for key in selected:
@@ -2041,146 +1111,153 @@ class StressTesterApp(ctk.CTk):
             total = f"{hours} h {mins:02d} min" if hours else f"{mins} min"
             summary = f"{len(selected)} of {len(self.test_vars)} selected · {total}"
             detail = f"{len(selected)} phase{'s' if len(selected) != 1 else ''} · about {total} of testing"
-        self.selection_summary_label.configure(text=summary)
-        self.start_summary_label.configure(text=detail)
-        self.start_button.configure(state="normal" if selected else "disabled")
+        self.selection_summary_label.setText(summary)
+        self.start_summary_label.setText(detail)
+        self.start_button.setEnabled(bool(selected))
 
-    def _build_dashboard_screen(self) -> None:
-        frame = self.dashboard_frame
-        frame.grid_columnconfigure(0, weight=3)
-        frame.grid_columnconfigure(1, weight=2, minsize=320)
-        frame.grid_rowconfigure(3, weight=1)
+    def _build_dashboard_screen(self) -> QWidget:
+        terminal = theme.terminal_style()
+        screen = QWidget()
+        outer = QVBoxLayout(screen)
+        outer.setContentsMargins(28, 20, 28, 20)
+        outer.setSpacing(0)
 
         # ---- Header: current phase and timers
-        header = ctk.CTkFrame(frame, fg_color="transparent")
-        header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=28, pady=(20, 10))
-        header.grid_columnconfigure(0, weight=1)
-        status = ctk.CTkFrame(header, fg_color="transparent")
-        status.grid(row=0, column=0, sticky="w")
-        self.phase_index_label = ctk.CTkLabel(status, text="WAITING", font=ui_font(11, "semibold"), text_color=TEXT_FAINT, anchor="w")
-        self.phase_index_label.grid(row=0, column=0, columnspan=2, sticky="w")
-        self.phase_label = ctk.CTkLabel(
-            status,
-            text=display_case("Ready"),
-            font=ui_font(26, "bold") if TERMINAL_STYLE else ui_font(24, "semibold"),
-            text_color=heading_color(),
-            anchor="w",
-        )
-        self.phase_label.grid(row=1, column=0, columnspan=2, sticky="w")
+        header = QHBoxLayout()
+        header.setSpacing(16)
+        status = QVBoxLayout()
+        status.setSpacing(0)
+        self.phase_index_label = _reserve_line(build_label("WAITING", 11, "semibold", "faint"))
+        status.addWidget(self.phase_index_label)
+        self.phase_label = _reserve_line(build_label(display_case("Ready"), 26 if terminal else 24, "bold" if terminal else "semibold", heading_tone()))
+        status.addWidget(self.phase_label)
         # Processor / graphics card the current phase runs on, e.g. "GPU  NVIDIA GeForce RTX 3080".
-        self.tested_hardware_label = ctk.CTkLabel(status, text="", font=ui_font(15, "semibold"), text_color=ACCENT, anchor="w", justify="left")
-        self.tested_hardware_label.grid(row=2, column=0, columnspan=2, sticky="w")
-        self.error_flag_label = ctk.CTkLabel(status, text="", font=ui_font(12, "semibold"), text_color=DANGER, anchor="w")
-        self.error_flag_label.grid(row=3, column=0, sticky="w", padx=(0, 10))
-        self.warning_flag_label = ctk.CTkLabel(status, text="", font=ui_font(12, "semibold"), text_color=WARNING, anchor="w")
-        self.warning_flag_label.grid(row=4, column=0, columnspan=2, sticky="w")
-        self.phase_status_label = ctk.CTkLabel(status, text="", font=ui_font(12), text_color=TEXT_MUTED, anchor="w", justify="left")
-        self.phase_status_label.grid(row=3, column=1, sticky="w")
+        self.tested_hardware_label = _reserve_line(build_label("", 15, "semibold", "accent"))
+        status.addWidget(self.tested_hardware_label)
+        flags = QHBoxLayout()
+        flags.setSpacing(10)
+        self.error_flag_label = _reserve_line(build_label("", 12, "semibold", "danger"))
+        flags.addWidget(self.error_flag_label)
+        self.phase_status_label = _reserve_line(build_label("", 12, tone="muted"))
+        flags.addWidget(self.phase_status_label)
+        flags.addStretch(1)
+        status.addLayout(flags)
+        self.warning_flag_label = _reserve_line(build_label("", 12, "semibold", "warning"))
+        status.addWidget(self.warning_flag_label)
+        header.addLayout(status, 1)
 
-        timers = ctk.CTkFrame(header, fg_color="transparent")
-        timers.grid(row=0, column=1, sticky="e")
-        self.countdown_label = self._build_timer_tile(timers, 0, "PHASE REMAINING")
-        self.full_matrix_countdown_label = self._build_timer_tile(timers, 1, "RUN REMAINING")
+        timers = QHBoxLayout()
+        timers.setSpacing(10)
+        self.countdown_label = self._build_timer_tile(timers, "PHASE REMAINING")
+        self.full_matrix_countdown_label = self._build_timer_tile(timers, "RUN REMAINING")
+        header.addLayout(timers)
+        outer.addLayout(header)
+        outer.addSpacing(10)
 
-        self.phase_progress = ctk.CTkProgressBar(frame, height=4, corner_radius=2, fg_color=BORDER, progress_color=ACCENT)
-        self.phase_progress.set(0)
-        self.phase_progress.grid(row=1, column=0, columnspan=2, sticky="ew", padx=28, pady=(0, 16))
+        self.phase_progress = MeterBar(4)
+        outer.addWidget(self.phase_progress)
+        outer.addSpacing(16)
+
+        middle = QHBoxLayout()
+        middle.setSpacing(16)
+        left = QVBoxLayout()
+        left.setSpacing(16)
+        middle.addLayout(left, 3)
 
         # ---- Telemetry: one card per device, each naming the hardware its sensors read
-        telemetry_panel, telemetry_body = build_panel(frame, "Live telemetry")
-        telemetry_panel.grid(row=2, column=0, sticky="nsew", padx=(28, 8), pady=(0, 16))
-        telemetry_body.grid_columnconfigure((0, 1, 2), weight=1, uniform="telemetry")
-        telemetry_body.grid_rowconfigure(1, weight=1)
+        telemetry_panel = Panel("Live telemetry")
+        telemetry_body = QGridLayout(telemetry_panel.body)
+        telemetry_body.setContentsMargins(0, 0, 0, 0)
+        telemetry_body.setSpacing(8)
         for device, column, row, rowspan in (("cpu", 0, 0, 2), ("gpu", 1, 0, 2), ("ram", 2, 0, 1), ("storage", 2, 1, 1)):
             title, metrics = TELEMETRY_CARDS[device]
-            card = self._build_telemetry_card(telemetry_body, device, title, metrics)
-            card.grid(row=row, column=column, rowspan=rowspan, sticky="nsew", padx=4, pady=4)
+            telemetry_body.addWidget(self._build_telemetry_card(device, title, metrics), row, column, rowspan, 1)
+            telemetry_body.setColumnStretch(column, 1)
+        left.addWidget(telemetry_panel)
         self._refresh_telemetry_device_names()
 
-        # ---- Completed phases
-        def logs_actions(panel_header: Any) -> None:
-            build_button(panel_header, "Refresh", role="ghost", command=self._refresh_completed_logs_ui, width=70, height=26).grid(
-                row=0, column=1, sticky="e"
-            )
-
-        logs_panel, logs_body = build_panel(frame, "Completed phases", actions=logs_actions)
-        logs_panel.grid(row=2, column=1, rowspan=2, sticky="nsew", padx=(8, 28), pady=(0, 16))
-        logs_body.grid_columnconfigure(0, weight=1)
-        logs_body.grid_rowconfigure(1, weight=1)
-        self.logs_status_label = ctk.CTkLabel(logs_body, text="", font=ui_font(12), text_color=TEXT_MUTED, anchor="w", justify="left")
-        self.logs_status_label.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        self.dashboard_logs_list = ctk.CTkScrollableFrame(
-            logs_body,
-            fg_color="transparent",
-            corner_radius=0,
-            scrollbar_button_color=BORDER_STRONG,
-            scrollbar_button_hover_color=TEXT_FAINT,
-        )
-        self.dashboard_logs_list.grid(row=1, column=0, sticky="nsew")
-        self.dashboard_logs_list.grid_columnconfigure(0, weight=1)
-
         # ---- Engine output
-        console_panel, console_body = build_panel(frame, "Engine output")
-        console_panel.grid(row=3, column=0, sticky="nsew", padx=(28, 8), pady=(0, 16))
-        console_body.grid_rowconfigure(0, weight=1)
-        console_body.grid_columnconfigure(0, weight=1)
-        self.console = ctk.CTkTextbox(
-            console_body,
-            state="disabled",
-            fg_color=CONSOLE,
-            border_width=1,
-            border_color=BORDER,
-            text_color=TEXT_MUTED,
-            font=mono_font(12),
-            corner_radius=RADIUS,
-            wrap="word",
-            scrollbar_button_color=BORDER_STRONG,
-        )
-        self.console.tag_config("error", foreground=DANGER)
-        self.console.tag_config("warning", foreground=WARNING)
-        self.console.grid(row=0, column=0, sticky="nsew")
+        console_panel = Panel("Engine output")
+        console_body = QVBoxLayout(console_panel.body)
+        console_body.setContentsMargins(0, 0, 0, 0)
+        self.console = QPlainTextEdit()
+        self.console.setObjectName("console")
+        self.console.setReadOnly(True)
+        self.console.setUndoRedoEnabled(False)
+        self.console.setFont(theme.mono_font(12))
+        self.console.setMaximumBlockCount(CONSOLE_MAX_LINES)  # the oldest lines go when it is full
+        self.console.setMinimumHeight(120)
+        console_body.addWidget(self.console)
+        self._console_formats: dict[str | None, QTextCharFormat] = {None: QTextCharFormat()}
+        for kind, tone in (("error", "danger"), ("warning", "warning")):
+            self._console_formats[kind] = QTextCharFormat()
+            self._console_formats[kind].setForeground(theme.tone_color(tone))
+        left.addWidget(console_panel, 1)
+
+        # ---- Completed phases
+        logs_panel = Panel("Completed phases")
+        logs_panel.setMinimumWidth(320)
+        logs_panel.header.addWidget(build_button("Refresh", "ghost", self._refresh_completed_logs_ui, width=70, height=26))
+        logs_body = QVBoxLayout(logs_panel.body)
+        logs_body.setContentsMargins(0, 0, 0, 0)
+        logs_body.setSpacing(8)
+        self.logs_status_label = build_label("", 12, tone="muted", wrap=True)
+        logs_body.addWidget(self.logs_status_label)
+        logs_list = QWidget()
+        self.dashboard_logs_layout = QVBoxLayout(logs_list)
+        self.dashboard_logs_layout.setContentsMargins(0, 0, 0, 0)
+        self.dashboard_logs_layout.setSpacing(6)
+        logs_body.addWidget(build_scroll_area(logs_list), 1)
+        middle.addWidget(logs_panel, 2)
+        outer.addLayout(middle, 1)
+        outer.addSpacing(16)
 
         # ---- Footer actions
-        footer = ctk.CTkFrame(frame, fg_color="transparent")
-        footer.grid(row=4, column=0, columnspan=2, sticky="ew", padx=28, pady=(0, 20))
-        footer.grid_columnconfigure(1, weight=1)
-        self.abort_button = build_button(footer, "Abort session", role="danger", command=self.orchestrator.abort_session, width=140)
-        self.abort_button.grid(row=0, column=0, sticky="w")
-        self.back_to_setup_button = build_button(footer, "Back to setup", role="primary", command=self._back_to_setup, width=140, state="disabled")
-        self.back_to_setup_button.grid(row=0, column=2, sticky="e")
+        footer = QHBoxLayout()
+        self.abort_button = build_button("Abort session", "danger", self.orchestrator.abort_session, width=140)
+        footer.addWidget(self.abort_button)
+        footer.addStretch(1)
+        # Enabled, and so in its primary colours, only when it is the next step.
+        self.back_to_setup_button = build_button("Back to setup", "primary", self._back_to_setup, width=140)
+        footer.addWidget(self.back_to_setup_button)
+        outer.addLayout(footer)
         self._set_dashboard_controls(session_running=False)
         self._refresh_completed_logs_ui()
+        return screen
 
-    def _build_telemetry_card(self, parent: Any, device: str, title: str, metrics: tuple[tuple[str, str, bool], ...]) -> ctk.CTkFrame:
-        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=RADIUS)
-        card.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(card, text=display_case(title), font=ui_font(11, "semibold"), text_color=TEXT_FAINT, anchor="w", height=16).grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(8, 0)
-        )
-        device_label = ctk.CTkLabel(card, text="", font=ui_font(13, "semibold"), text_color=heading_color(), anchor="w", justify="left")
-        device_label.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12)
-        # Model names are long; wrap them to the card instead of letting them widen the column.
-        card.bind("<Configure>", lambda event: device_label.configure(wraplength=max(80, event.width - 24)), add="+")
+    def _build_telemetry_card(self, device: str, title: str, metrics: tuple[tuple[str, str, bool], ...]) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        grid = QGridLayout(card)
+        grid.setContentsMargins(12, 8, 12, 8)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(2)
+        grid.setColumnStretch(0, 1)
+        grid.addWidget(build_label(display_case(title), 11, "semibold", "faint"), 0, 0, 1, 2)
+        # Model names are long: they wrap inside the card instead of widening its column.
+        device_label = build_label("", 13, "semibold", heading_tone(), wrap=True)
+        device_label.setMinimumWidth(80)
+        grid.addWidget(device_label, 1, 0, 1, 2)
         self.telemetry_device_labels[device] = device_label
-        build_divider(card).grid(row=2, column=0, columnspan=2, sticky="ew", padx=12, pady=(6, 2))
+        grid.setRowMinimumHeight(2, 6)
+        grid.addWidget(build_divider(), 3, 0, 1, 2)
 
-        row = 3
+        row = 4
         for key, label, has_bar in metrics:
-            ctk.CTkLabel(card, text=label, font=ui_font(12), text_color=TEXT_MUTED, anchor="w", height=22).grid(
-                row=row, column=0, sticky="w", padx=(12, 6), pady=(4, 0)
-            )
-            value_label = ctk.CTkLabel(card, text="-", font=ui_font(15, "semibold"), text_color=TEXT, anchor="e", height=22)
-            value_label.grid(row=row, column=1, sticky="e", padx=(0, 12), pady=(4, 0))
+            grid.setRowMinimumHeight(row, 4)
+            grid.addWidget(build_label(label, 12, tone="muted"), row + 1, 0)
+            value_label = build_label("-", 15, "semibold", align=RIGHT)
+            grid.addWidget(value_label, row + 1, 1)
             self.telemetry_labels[key] = value_label
             if has_bar:
-                bar = ctk.CTkProgressBar(card, height=4, corner_radius=2, fg_color=BORDER, progress_color=ACCENT)
-                bar.set(0)
+                bar = MeterBar(4)
                 self.telemetry_bars[key] = bar
+                grid.addWidget(bar, row + 2, 0, 1, 2)
             else:
-                bar = ctk.CTkFrame(card, height=4, fg_color="transparent")  # keeps the rows evenly spaced
-            bar.grid(row=row + 1, column=0, columnspan=2, sticky="ew", padx=12, pady=(2, 2))
-            row += 2
-        card.grid_rowconfigure(row, weight=1, minsize=8)
+                grid.setRowMinimumHeight(row + 2, 4)  # keeps the rows evenly spaced
+            row += 3
+        grid.setRowStretch(row, 1)
+        grid.setRowMinimumHeight(row, 8)
         return card
 
     def _refresh_telemetry_device_names(self) -> None:
@@ -2197,48 +1274,48 @@ class StressTesterApp(ctk.CTk):
             elif device == "ram":
                 name = f"{psutil.virtual_memory().total / 1024 ** 3:.0f} GB total"
             label = self.telemetry_device_labels[device]
-            label.configure(text=name or "No sensor assigned", text_color=heading_color() if name else TEXT_FAINT)
+            label.setText(name or "No sensor assigned")
+            set_tone(label, heading_tone() if name else "faint")
 
     @staticmethod
-    def _build_timer_tile(parent: Any, column: int, title: str) -> ctk.CTkLabel:
-        tile = ctk.CTkFrame(
-            parent,
-            fg_color=PANEL,
-            corner_radius=RADIUS,
-            border_width=1,
-            border_color=BORDER_STRONG if TERMINAL_STYLE else BORDER,
-            width=170,
-            height=70,
-        )
-        tile.grid(row=0, column=column, padx=(0 if column == 0 else 10, 0))
-        tile.grid_propagate(False)
-        tile.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(tile, text=title, font=ui_font(10, "semibold"), text_color=TEXT_FAINT).grid(row=0, column=0, pady=(9, 0))
-        value = ctk.CTkLabel(tile, text="--:--", font=ui_font(24, "bold") if TERMINAL_STYLE else ui_font(22, "semibold"), text_color=heading_color())
-        value.grid(row=1, column=0)
+    def _build_timer_tile(row: QHBoxLayout, title: str) -> QLabel:
+        terminal = theme.terminal_style()
+        tile = QFrame()
+        tile.setObjectName("tile")
+        tile.setFixedSize(170, 70)
+        layout = QVBoxLayout(tile)
+        layout.setContentsMargins(8, 9, 8, 9)
+        layout.setSpacing(0)
+        layout.addWidget(build_label(title, 10, "semibold", "faint", align=Qt.AlignmentFlag.AlignCenter))
+        value = build_label("--:--", 24 if terminal else 22, "bold" if terminal else "semibold", heading_tone(), align=Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(value, 1)
+        row.addWidget(tile)
         return value
 
     def _load_presets_into_menu(self) -> None:
         values = ["Custom", *sorted(self.presets.keys())]
-        self.preset_menu.configure(values=values)
+        self.preset_menu.set_values(values)
         if self.preset_var.get() not in values:
             self.preset_var.set("Custom")
 
     def _open_telemetry_settings(self, review_notice: str | None = None) -> None:
-        if self.telemetry_window is not None and self.telemetry_window.winfo_exists():
-            if review_notice is not None:
-                self.telemetry_window.set_review_notice(review_notice)
-            self.telemetry_window.lift()
-            self.telemetry_window.focus()
-            return
-        TelemetrySettingsWindow(self, review_notice=review_notice)
+        window = self.telemetry_window
+        if window is None or not alive(window):
+            window = TelemetrySettingsWindow(self, review_notice=review_notice)
+        elif review_notice is not None:
+            window.set_review_notice(review_notice)
+        window.show()
+        window.raise_()
+        window.activateWindow()
 
-    def _run_startup_sensor_checks(self) -> None:
-        """PawnIO first, then assign sensors automatically and ask for a review.
+    def _run_startup_checks(self) -> None:
+        """What the last run left behind, then PawnIO, then the sensors: they are assigned
+        automatically and shown for review.
 
-        That happens until the user approves an assignment, and once more on the first launch
+        The review happens until the user approves an assignment, and once more on the first launch
         with PawnIO running when the approved assignment was made without it.
         """
+        self._show_crash_recovery_if_needed()
         install_started = self._maybe_prompt_pawnio_install()
         self._start_pawnio_watch()
         confirmed = bool(self.settings.get("sensor_assignment_confirmed"))
@@ -2308,17 +1385,23 @@ class StressTesterApp(ctk.CTk):
         return ""
 
     def _start_pawnio_watch(self) -> None:
-        if self._pawnio_watch_job is None and self.pawnio_status.get("is_running") is False:
-            self._pawnio_watch_job = self.after(PAWNIO_WATCH_INTERVAL_MS, self._watch_pawnio)
+        if not self._pawnio_watch_pending and self.pawnio_status.get("is_running") is False:
+            self._pawnio_watch_pending = True
+            after(PAWNIO_WATCH_INTERVAL_MS, self, self._watch_pawnio)
 
     def _watch_pawnio(self) -> None:
         """Poll for a PawnIO driver installed while the app runs and pick it up without a restart."""
-        self._pawnio_watch_job = None
+        self._pawnio_watch_pending = False
         self._refresh_pawnio_status()
         # Wait out a running test (rebuilding the sensor session would blind the thermal kill switch
         # for a moment) and any open modal dialog.
-        if not self.pawnio_status.get("is_running") or self.orchestrator.is_session_running() or self.grab_current() is not None:
-            self._pawnio_watch_job = self.after(PAWNIO_WATCH_INTERVAL_MS, self._watch_pawnio)
+        if (
+            not self.pawnio_status.get("is_running")
+            or self.orchestrator.is_session_running()
+            or QApplication.activeModalWidget() is not None
+        ):
+            self._pawnio_watch_pending = True
+            after(PAWNIO_WATCH_INTERVAL_MS, self, self._watch_pawnio)
             return
         self._on_pawnio_driver_ready()
 
@@ -2351,15 +1434,8 @@ class StressTesterApp(ctk.CTk):
         if result <= 32:
             self._show_error("Restart Failed", "Unable to start the app again. Close it and start it again manually.")
             return False
-        self._on_close()
+        self.close_without_asking()
         return True
-
-    def _open_thermal_settings(self) -> None:
-        if self.thermal_window is not None and self.thermal_window.winfo_exists():
-            self.thermal_window.lift()
-            self.thermal_window.focus()
-            return
-        ThermalSettingsWindow(self)
 
     def _refresh_pawnio_status(self) -> None:
         try:
@@ -2377,9 +1453,11 @@ class StressTesterApp(ctk.CTk):
             if path.exists():
                 return path
 
-        for path in (self.root_path / "Engines").rglob("*PawnIO*.exe"):
-            if path.is_file():
-                return path
+        engines = self.root_path / "Engines"
+        if engines.is_dir():
+            for path in engines.rglob("*PawnIO*.exe"):
+                if path.is_file():
+                    return path
         return None
 
     def _cpu_temperature_driver_needed(self) -> bool:
@@ -2467,6 +1545,14 @@ class StressTesterApp(ctk.CTk):
         self._start_pawnio_watch()
         return True
 
+    def _open_thermal_settings(self) -> None:
+        window = self.thermal_window
+        if window is None or not alive(window):
+            window = ThermalSettingsWindow(self)
+            window.open()  # blocks the app's window, not the event pump
+        window.raise_()
+        window.activateWindow()
+
     def _refresh_telemetry_mapping_state(
         self,
         show_feedback: bool = False,
@@ -2488,9 +1574,9 @@ class StressTesterApp(ctk.CTk):
                 category.key: UNASSIGNED_SENSOR_OPTION for category in TELEMETRY_CATEGORIES
             }
             self.telemetry_status_summary = f"Telemetry discovery failed: {exc}"
-            self.telemetry_status_color = DANGER
+            self.telemetry_status_tone = "danger"
             self.telemetry_header_status_text = "●  Sensor scan failed"
-            self.telemetry_header_status_color = DANGER
+            self.telemetry_header_status_tone = "danger"
             self.orchestrator.configure_telemetry(self.settings.get("telemetry_mappings"))
             self._apply_telemetry_state_to_ui()
             return
@@ -2627,38 +1713,30 @@ class StressTesterApp(ctk.CTk):
             parts.append("Telemetry mappings refreshed.")
 
         self.telemetry_status_summary = " ".join(parts)
-        self.telemetry_status_color = (
-            DANGER
-            if invalid_saved_categories
-            else WARNING
-            if (
-                unassigned_categories
-                or no_data_categories
-                or pawnio_problem
-            )
-            else ACCENT
-        )
+        if invalid_saved_categories:
+            self.telemetry_status_tone = "danger"
+        elif unassigned_categories or no_data_categories or pawnio_problem:
+            self.telemetry_status_tone = "warning"
+        else:
+            self.telemetry_status_tone = "accent"
         if invalid_saved_categories or unassigned_categories:
             self.telemetry_header_status_text = "●  Some sensors are not assigned"
-            self.telemetry_header_status_color = DANGER
+            self.telemetry_header_status_tone = "danger"
         elif pawnio_problem:
             self.telemetry_header_status_text = (
                 "●  PawnIO driver missing" if pawnio_problem == "missing" else "●  PawnIO driver not running"
             )
-            self.telemetry_header_status_color = WARNING
+            self.telemetry_header_status_tone = "warning"
         else:
             self.telemetry_header_status_text = "●  All sensors assigned"
-            self.telemetry_header_status_color = ACCENT
+            self.telemetry_header_status_tone = "accent"
         self._apply_telemetry_state_to_ui()
 
     def _apply_telemetry_state_to_ui(self) -> None:
         self._refresh_telemetry_device_names()
-        if hasattr(self, "telemetry_header_status_label"):
-            self.telemetry_header_status_label.configure(
-                text=self.telemetry_header_status_text,
-                text_color=self.telemetry_header_status_color,
-            )
-        if self.telemetry_window is not None and self.telemetry_window.winfo_exists():
+        self.telemetry_header_status_label.setText(self.telemetry_header_status_text)
+        set_tone(self.telemetry_header_status_label, self.telemetry_header_status_tone)
+        if alive(self.telemetry_window):
             self.telemetry_window.apply_mapping_state()
 
     def _show_dialog(
@@ -2668,16 +1746,19 @@ class StressTesterApp(ctk.CTk):
         dialog_type: str = "info",
         buttons: list[tuple[str, str, Any]] | None = None,
         default_result: Any = None,
+        size: tuple[int, int] = (560, 320),
     ) -> Any:
         dialog = AppMessageDialog(
-            self,
+            # Over the dialog that asks, when there is one (thermal limits, the review of the sensors).
+            QApplication.activeModalWidget() or self,
             title=title,
             message=message,
             dialog_type=dialog_type,
             buttons=buttons,
             default_result=default_result,
+            size=size,
         )
-        return dialog.show()
+        return dialog.ask()
 
     def _show_info(self, title: str, message: str) -> None:
         self._show_dialog(title, message, dialog_type="info")
@@ -2709,7 +1790,7 @@ class StressTesterApp(ctk.CTk):
             default_value=default_value,
             confirm_label=confirm_label,
         )
-        return dialog.show()
+        return dialog.ask()
 
     def _show_crash_recovery_if_needed(self) -> None:
         crash_state = self.orchestrator.check_crash_recovery(bool(self.settings.get("event_log_warnings", True)))
@@ -2717,9 +1798,18 @@ class StressTesterApp(ctk.CTk):
             return
         test_key = str(crash_state.get("current_test", "") or "")
         failed_test = self.orchestrator._test_catalog().get(test_key, test_key or "Unknown")
+        if crash_state.get("current_step"):
+            failed_test += f"\nIt was running: {crash_state['current_step']}"
         run_id = crash_state.get("run_id") or "Unknown"
+        if crash_state.get("system_restarted") is False:
+            cause = (
+                "The previous diagnostics run was interrupted, but Windows did not restart: the app was "
+                "closed, killed or crashed, or the user signed out."
+            )
+        else:
+            cause = "The previous diagnostics run was interrupted, most likely by a system crash or power loss."
         message = (
-            "The previous diagnostics run was interrupted, most likely by a system crash or power loss.\n\n"
+            f"{cause}\n\n"
             f"Test marked FAILED (System Crash): {failed_test}\n"
             f"Run: {run_id}"
         )
@@ -2749,7 +1839,7 @@ class StressTesterApp(ctk.CTk):
             shortcut_targets=[("Logotypes", default_dir)],
             confirm_label="Use Logo",
         )
-        file_path = dialog.show()
+        file_path = dialog.ask()
         if file_path:
             self.logo_var.set(file_path)
 
@@ -2761,10 +1851,8 @@ class StressTesterApp(ctk.CTk):
             self._show_warning("Settings Not Saved", f"Unable to save settings.json:\n{exc}")
 
     def _sync_certificate_field_states(self) -> None:
-        customer_state = "normal" if self.include_customer_name_var.get() else "disabled"
-        machine_state = "normal" if self.include_machine_name_var.get() else "disabled"
-        self.customer_name_entry.configure(state=customer_state)
-        self.certificate_machine_name_entry.configure(state=machine_state)
+        self.customer_name_entry.setEnabled(bool(self.include_customer_name_var.get()))
+        self.certificate_machine_name_entry.setEnabled(bool(self.include_machine_name_var.get()))
 
     def _save_preset(self) -> None:
         name = self._ask_string("Preset Name", "Enter a preset name:", confirm_label="Save")
@@ -2804,6 +1892,7 @@ class StressTesterApp(ctk.CTk):
         self.vram_gb_var.set(self.default_vram_gb)
         target_drive = self.default_target_drive if self.default_target_drive in self.drive_options else self.drive_options[0]
         self.target_drive_var.set(target_drive)
+        self._apply_routine_state({})
         self.preset_var.set("Custom")
 
     def _apply_preset(self, preset_name: str) -> None:
@@ -2824,14 +1913,11 @@ class StressTesterApp(ctk.CTk):
         if "ram_safety_margin_gb" in payload:
             self.ram_margin_var.set(f"{payload['ram_safety_margin_gb']:g}")
 
-
-        if "target_drive" in payload:
-            valid_drives = [opt.lower() for opt in self.drive_options]
-            if str(payload["target_drive"]).lower() in valid_drives:
-                for opt in self.drive_options:
-                    if opt.lower() == str(payload["target_drive"]).lower():
-                        self.target_drive_var.set(opt)
-                        break
+        saved_drive = str(payload.get("target_drive", "")).casefold()
+        for option in self.drive_options:
+            if option.casefold() == saved_drive:
+                self.target_drive_var.set(option)
+                break
 
         if "logo_path" in payload:
             self.logo_var.set(str(payload["logo_path"]))
@@ -2849,7 +1935,61 @@ class StressTesterApp(ctk.CTk):
             self.include_machine_name_var.set(bool(payload["include_machine_name"]))
         if "certificate_machine_name" in payload:
             self.certificate_machine_name_var.set(str(payload["certificate_machine_name"]))
-        self._sync_certificate_field_states()
+        # Presets from before routines could be chosen run them automatically.
+        self._apply_routine_state(payload.get("routines"))
+
+    def _routine_state(self) -> dict[str, Any]:
+        """The routine choices as saved in a preset."""
+        cycled = self._cycle_cores()
+        state: dict[str, Any] = {
+            "single_core": self.single_core_var.get(),
+            "core_turn": self.core_turn_var.get().strip(),
+            # The cores Core cycling goes round, by number; "all" follows the processor it is loaded on.
+            "cycle_cores": "all" if cycled is None else [] if isinstance(cycled, str) else list(cycled),
+        }
+        for phase in ROUTINES:
+            state[phase] = {
+                "mode": self.routine_mode_vars[phase].get(),
+                "routines": {
+                    key: {
+                        "enabled": bool(self.routine_enabled_vars[phase][key].get()),
+                        "minutes": self._parse_duration_minutes(self.routine_minutes_vars[phase][key].get()) or 0,
+                    }
+                    for key in self.routine_enabled_vars[phase]
+                },
+            }
+        return state
+
+    def _apply_routine_state(self, state: Any) -> None:
+        """Set the routine choices from a preset; anything it does not say goes back to the default."""
+        state = state if isinstance(state, dict) else {}
+        for phase in ROUTINES:
+            saved = state.get(phase)
+            saved = saved if isinstance(saved, dict) else {}
+            routines = saved.get("routines")
+            routines = routines if isinstance(routines, dict) else {}
+            # Automatic first, so the phase's own minutes are not overwritten while the routines change.
+            self.routine_mode_vars[phase].set(ROUTINES_AUTOMATIC)
+            for key in self.routine_enabled_vars[phase]:
+                entry = routines.get(key)
+                entry = entry if isinstance(entry, dict) else {}
+                minutes = entry.get("minutes")
+                valid = isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0
+                self.routine_minutes_vars[phase][key].set(str(minutes) if valid else self.default_phase_duration_minutes)
+                self.routine_enabled_vars[phase][key].set(bool(entry.get("enabled")) and valid)
+            if saved.get("mode") == ROUTINES_CUSTOM and any(enabled.get() for enabled in self.routine_enabled_vars[phase].values()):
+                self.routine_mode_vars[phase].set(ROUTINES_CUSTOM)
+        core = str(state.get("single_core", AUTO_CORE_OPTION))
+        self.single_core_var.set(core if core in self.core_options else AUTO_CORE_OPTION)
+        self.core_turn_var.set(str(state.get("core_turn") or AUTO_CORE_OPTION))
+        if isinstance(self._core_turn_seconds(), str):
+            self.core_turn_var.set(AUTO_CORE_OPTION)  # a preset that was edited by hand
+        # Cores this processor does not have (a preset from a bigger one) are left out; with none
+        # of the saved cores here, all are ticked.
+        saved_cores = state.get("cycle_cores")
+        wanted = {index for index in saved_cores if index in self.cycle_core_vars} if isinstance(saved_cores, list) else set()
+        for index, variable in self.cycle_core_vars.items():
+            variable.set(not wanted or index in wanted)
 
     def _collect_form_state(self) -> dict[str, Any]:
         enabled = {key: var.get() for key, var in self.test_vars.items()}
@@ -2859,13 +1999,7 @@ class StressTesterApp(ctk.CTk):
                 durations[key] = max(0, int(value.get() or 0))
             except ValueError:
                 durations[key] = 0
-                
-        ram_fill_percent = self._parse_float(self.ram_fill_var.get(), RAM_FILL_PERCENT)
-        ram_safety_margin_gb = self._parse_float(self.ram_margin_var.get(), RAM_SAFETY_MARGIN_GB)
 
-        gpu_resolution = self.gpu_res_var.get()
-        generate_report = self.generate_report_var.get()
-            
         return {
             "enabled": enabled,
             "durations": durations,
@@ -2874,12 +2008,13 @@ class StressTesterApp(ctk.CTk):
             "customer_name": self.customer_name_var.get().strip(),
             "include_machine_name": self.include_machine_name_var.get(),
             "certificate_machine_name": self.certificate_machine_name_var.get().strip(),
-            "ram_fill_percent": ram_fill_percent,
-            "ram_safety_margin_gb": ram_safety_margin_gb,
+            "ram_fill_percent": self._parse_float(self.ram_fill_var.get(), RAM_FILL_PERCENT),
+            "ram_safety_margin_gb": self._parse_float(self.ram_margin_var.get(), RAM_SAFETY_MARGIN_GB),
             "target_drive": self.target_drive_var.get(),
-            "gpu_resolution": gpu_resolution,
+            "gpu_resolution": self.gpu_res_var.get(),
             "vram_gb": int(self.vram_gb_var.get()),
-            "generate_report": generate_report,
+            "generate_report": self.generate_report_var.get(),
+            "routines": self._routine_state(),
         }
 
     def _confirm_long_furmark_patterns(self, selections: dict[str, int]) -> bool:
@@ -2924,13 +2059,24 @@ class StressTesterApp(ctk.CTk):
             return None
         return value if value > 0 else None
 
-    def _validate_start_inputs(self, payload: dict[str, Any]) -> tuple[dict[str, int], float, float, int] | None:
+    def _validate_start_inputs(
+        self, payload: dict[str, Any]
+    ) -> tuple[dict[str, int], float, float, int, dict[str, list[RoutineSelection]]] | None:
         catalog = self.orchestrator._test_catalog()
         selections: dict[str, int] = {}
+        routines: dict[str, list[RoutineSelection]] = {}
         invalid_durations: list[str] = []
         for key, enabled_var in self.test_vars.items():
             if not enabled_var.get():
                 selections[key] = 0
+                continue
+            if key in ROUTINES and self.routine_mode_vars[key].get() == ROUTINES_CUSTOM:
+                chosen = self._collect_routines(key)
+                if isinstance(chosen, str):
+                    self._show_error("Validation Error", f"{catalog.get(key, key)}: {chosen}.")
+                    return None
+                routines[key] = chosen
+                selections[key] = sum(selection.minutes for selection in chosen)
                 continue
             minutes = self._parse_duration_minutes(self.duration_vars[key].get())
             if minutes is None:
@@ -2992,7 +2138,7 @@ class StressTesterApp(ctk.CTk):
             ):
                 return None
 
-        return selections, ram_fill_percent, ram_safety_margin_gb, vram_gb
+        return selections, ram_fill_percent, ram_safety_margin_gb, vram_gb, routines
 
     @staticmethod
     def _parse_float(text: str, default: float) -> float:
@@ -3043,7 +2189,7 @@ class StressTesterApp(ctk.CTk):
         validated = self._validate_start_inputs(payload)
         if validated is None:
             return
-        selections, ram_fill_percent, ram_safety_margin_gb, vram_gb = validated
+        selections, ram_fill_percent, ram_safety_margin_gb, vram_gb, routines = validated
 
         if not self._confirm_thermal_protection(selections):
             return
@@ -3061,56 +2207,50 @@ class StressTesterApp(ctk.CTk):
                 gpu_resolution=payload["gpu_resolution"],
                 generate_report=payload["generate_report"],
                 vram_gb=vram_gb,
+                routines=routines,
             )
         except Exception as exc:
             self._show_error("Unable to start", str(exc))
             return
 
-        self.console.configure(state="normal")
-        self.console.delete("1.0", "end")
-        self.console.configure(state="disabled")
-        
-        self.error_flag_label.configure(text="")
-        self.warning_flag_label.configure(text="")
-        self.phase_status_label.configure(text="")
-        self.tested_hardware_label.configure(text="")
-        self.phase_index_label.configure(text="STARTING")
-        self.phase_label.configure(text=display_case("Preparing first phase"), text_color=heading_color())
-        self.phase_progress.configure(progress_color=ACCENT)
+        self.console.clear()
+        self.error_flag_label.setText("")
+        self.warning_flag_label.setText("")
+        self.phase_status_label.setText("")
+        self.tested_hardware_label.setText("")
+        self.phase_index_label.setText("STARTING")
+        self._show_phase_title(display_case("Preparing first phase"), heading_tone())
+        self.phase_progress.set_tone("accent")
         self.phase_progress.set(0)
-        self.countdown_label.configure(text="--:--")
-        self.full_matrix_countdown_label.configure(text="--:--")
-        
+        self.countdown_label.setText("--:--")
+        self.full_matrix_countdown_label.setText("--:--")
+
         self.completed_logs_data = []
         self._set_dashboard_controls(session_running=True)
         self._refresh_completed_logs_ui()
-            
-        self.setup_frame.grid_remove()
-        self.dashboard_frame.grid()
+
+        self.close_core_checklist()
+        self._show_screen(self.dashboard_frame)
 
     def _back_to_setup(self) -> None:
         if self.orchestrator.session_thread and self.orchestrator.session_thread.is_alive():
             self._show_info("Session running", "Abort the current diagnostics session before returning to setup.")
             return
-        self.dashboard_frame.grid_remove()
-        self.setup_frame.grid()
+        self._show_screen(self.setup_frame)
 
     def _drain_events(self) -> None:
-        try:
-            for _ in range(MAX_EVENTS_PER_DRAIN):
+        for _ in range(MAX_EVENTS_PER_DRAIN):
+            try:
+                event = self.orchestrator.event_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._handle_event(event)
+            except Exception as exc:  # keep the event pump alive no matter what one event does
                 try:
-                    event = self.orchestrator.event_queue.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    self._handle_event(event)
-                except Exception as exc:  # keep the UI pump alive no matter what one event does
-                    try:
-                        self._append_console(f"[UI] Failed to process {event.get('type')} event: {exc}", is_error=True)
-                    except Exception:
-                        pass
-        finally:
-            self.after(100, self._drain_events)
+                    self._append_console(f"[UI] Failed to process {event.get('type')} event: {exc}", is_error=True)
+                except Exception:
+                    pass
 
     def _handle_event(self, event: dict[str, Any]) -> None:
         event_type = event["type"]
@@ -3121,12 +2261,10 @@ class StressTesterApp(ctk.CTk):
         elif event_type == EVENT_TELEMETRY:
             self._update_telemetry(event["sample"])
         elif event_type == EVENT_ALERT:
-            if hasattr(self, "error_flag_label"):
-                self.error_flag_label.configure(text="●  Issues detected")
+            self.error_flag_label.setText("●  Issues detected")
             self._append_console(f"[ALERT] {event['message']}", is_error=True)
         elif event_type == EVENT_WARNING:
-            if hasattr(self, "warning_flag_label"):
-                self.warning_flag_label.configure(text="●  Windows event log warnings worth checking")
+            self.warning_flag_label.setText("●  Windows event log warnings worth checking")
             self._append_console(f"[WARNING] {event['message']}", is_warning=True)
         elif event_type == EVENT_STATUS:
             self._append_console(f"[STATUS] {event['message']}")
@@ -3140,42 +2278,48 @@ class StressTesterApp(ctk.CTk):
 
     def _append_console(self, line: str, is_error: bool = False, is_warning: bool = False) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")
-        self.console.configure(state="normal")
-        tag = "error" if is_error else "warning" if is_warning else None
-        self.console.insert("end", f"[{timestamp}] {line}\n", tag)
-        line_count = int(self.console.index("end-1c").split(".")[0])
-        if line_count > CONSOLE_MAX_LINES:
-            self.console.delete("1.0", f"{line_count - CONSOLE_MAX_LINES + 1}.0")
-        self.console.see("end")
-        self.console.configure(state="disabled")
+        kind = "error" if is_error else "warning" if is_warning else None
+        document = self.console.document()
+        cursor = QTextCursor(document)
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if not document.isEmpty():
+            cursor.insertBlock()
+        cursor.insertText(f"[{timestamp}] {line}", self._console_formats[kind])
+        self._scroll_console_to_end()
+
+    def _scroll_console_to_end(self) -> None:
+        bar = self.console.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _show_phase_title(self, text: str, tone: str) -> None:
+        self.phase_label.setText(text)
+        set_tone(self.phase_label, tone)
 
     def _update_phase(self, event: dict[str, Any]) -> None:
-        self.phase_index_label.configure(text=f"PHASE {event['phase_index']} OF {event['total_phases']}")
-        self.phase_label.configure(text=display_case(event["label"]), text_color=heading_color())
-        self.tested_hardware_label.configure(
-            text="     ".join(f"{role}  {name}" for role, name in event.get("tested_hardware", []))
-        )
+        self.phase_index_label.setText(f"PHASE {event['phase_index']} OF {event['total_phases']}")
+        self._show_phase_title(display_case(event["label"]), heading_tone())
+        self.tested_hardware_label.setText("     ".join(f"{role}  {name}" for role, name in event.get("tested_hardware", [])))
         phase_seconds = max(1.0, float(event.get("duration_minutes", 0) or 0) * 60)
         if event.get("finishing"):
             # Phase duration is over; engines get a short grace period to exit on their own.
-            self.countdown_label.configure(text="FINISHING")
-            self.phase_status_label.configure(
-                text=f"Duration reached - waiting for engines to finish ({int(event.get('finishing_remaining_seconds', 0))}s max)"
+            self.countdown_label.setText("FINISHING")
+            self.phase_status_label.setText(
+                f"Duration reached - waiting for engines to finish ({int(event.get('finishing_remaining_seconds', 0))}s max)"
             )
             self.phase_progress.set(1.0)
         else:
-            self.phase_status_label.configure(text="")
+            # CPU and RAM phases say which routine, and which core, is running.
+            activity = str(event.get("activity") or "")
+            self.phase_status_label.setText(f"Running: {activity}" if activity else "")
             remaining = int(event["remaining_seconds"])
             mins, secs = divmod(max(0, remaining), 60)
-            self.countdown_label.configure(text=f"{mins:02d}:{secs:02d}")
+            self.countdown_label.setText(f"{mins:02d}:{secs:02d}")
             self.phase_progress.set(max(0.0, min(1.0, 1.0 - remaining / phase_seconds)))
 
         total_remaining = int(event.get("total_remaining_seconds", 0))
         t_mins, t_secs = divmod(max(0, total_remaining), 60)
         t_hours, t_mins = divmod(t_mins, 60)
-        self.full_matrix_countdown_label.configure(
-            text=f"{t_hours}:{t_mins:02d}:{t_secs:02d}" if t_hours else f"{t_mins:02d}:{t_secs:02d}"
-        )
+        self.full_matrix_countdown_label.setText(f"{t_hours}:{t_mins:02d}:{t_secs:02d}" if t_hours else f"{t_mins:02d}:{t_secs:02d}")
 
     def _update_telemetry(self, sample: dict[str, Any]) -> None:
         temperature_limits = {
@@ -3193,26 +2337,29 @@ class StressTesterApp(ctk.CTk):
             label = self.telemetry_labels[key]
             bar = self.telemetry_bars.get(key)
             if value is None:
-                label.configure(text="No data" if mappings.get(key) else "Unassigned", text_color=TEXT_FAINT)
+                label.setText("No data" if mappings.get(key) else "Unassigned")
+                set_tone(label, "faint")
                 if bar is not None:
                     bar.set(0)
                 continue
             category = TELEMETRY_CATEGORY_MAP[key]
             unit = SENSOR_READING_UNITS.get(category.sensor_type, "")
             if category.sensor_type == "Clock":
-                label.configure(text=f"{value:.0f}{unit}", text_color=heading_color())
+                label.setText(f"{value:.0f}{unit}")
+                set_tone(label, heading_tone())
                 continue
-            color = ACCENT
+            tone = "accent"
             if key in temperature_limits:
                 limit = temperature_limits[key]
                 # Bars fill towards the abort limit and change colour as it gets close.
                 fraction = value / limit if limit else 0.0
-                color = DANGER if value >= limit - 5 else WARNING if value >= limit - 15 else ACCENT
+                tone = "danger" if value >= limit - 5 else "warning" if value >= limit - 15 else "accent"
             else:
                 fraction = value / scales.get(key, 100.0)
-            label.configure(text=f"{value:.1f}{unit}", text_color=heading_color() if color == ACCENT else color)
+            label.setText(f"{value:.1f}{unit}")
+            set_tone(label, heading_tone() if tone == "accent" else tone)
             if bar is not None:
-                bar.configure(progress_color=color)
+                bar.set_tone(tone)
                 bar.set(max(0.0, min(1.0, float(fraction))))
 
     def _add_completed_log(self, meta: dict[str, Any]) -> None:
@@ -3264,55 +2411,45 @@ class StressTesterApp(ctk.CTk):
             status_text = f"{count} finished · {failed} not passed"
         else:
             status_text = f"{count} finished · all passed"
-        self.logs_status_label.configure(text=status_text)
+        self.logs_status_label.setText(status_text)
 
-        for widget in self.dashboard_logs_list.winfo_children():
-            widget.destroy()
-        for index, meta in enumerate(self.completed_logs_data):
-            status = str(meta.get("status", ""))
-            status_fg, status_bg = status_colors(status)
-            row = ctk.CTkFrame(self.dashboard_logs_list, fg_color=CARD, corner_radius=RADIUS)
-            row.grid(row=index, column=0, sticky="ew", pady=3)
-            row.grid_columnconfigure(0, weight=1)
-            name = ctk.CTkLabel(row, text=meta["test_name"], font=ui_font(13, "semibold"), text_color=TEXT, anchor="w")
-            name.grid(row=0, column=0, sticky="w", padx=12, pady=(8, 2))
-            detail = ctk.CTkFrame(row, fg_color="transparent")
-            detail.grid(row=1, column=0, sticky="w", padx=12, pady=(0, 10))
-            ctk.CTkLabel(
-                detail,
-                text=status_tag(status),
-                font=ui_font(10, "semibold"),
-                text_color=status_fg,
-                fg_color=status_bg,
-                corner_radius=6,
-                height=20,
-            ).grid(row=0, column=0)
-            ctk.CTkLabel(
-                detail,
-                text=format_duration(float(meta.get("duration_seconds", 0.0) or 0.0)),
-                font=ui_font(12),
-                text_color=TEXT_MUTED,
-            ).grid(row=0, column=1, padx=(8, 0))
-            build_button(row, "View log", role="ghost", command=lambda m=meta: self._open_log_modal(m), width=70, height=28).grid(
-                row=0, column=1, rowspan=2, padx=(0, 6)
-            )
-            for widget in (row, name, detail):
-                widget.bind("<Button-1>", lambda _event, m=meta: self._open_log_modal(m))
+        clear_layout(self.dashboard_logs_layout)
+        for meta in self.completed_logs_data:
+            row = ClickableFrame()
+            row.setObjectName("card")
+            row.setCursor(Qt.CursorShape.PointingHandCursor)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(12, 8, 6, 10)
+            texts = QVBoxLayout()
+            texts.setSpacing(4)
+            texts.addWidget(build_elided_label(meta["test_name"], 13, "semibold"))
+            detail = QHBoxLayout()
+            detail.setSpacing(8)
+            detail.addWidget(build_pill(str(meta.get("status", ""))))
+            detail.addWidget(build_label(format_duration(float(meta.get("duration_seconds", 0.0) or 0.0)), 12, tone="muted"))
+            detail.addStretch(1)
+            texts.addLayout(detail)
+            layout.addLayout(texts, 1)
+            layout.addWidget(build_button("View log", "ghost", lambda meta=meta: self._open_log_modal(meta), width=70, height=28))
+            row.clicked.connect(lambda meta=meta: self._open_log_modal(meta))
+            self.dashboard_logs_layout.addWidget(row)
+        self.dashboard_logs_layout.addStretch(1)
 
     def _open_log_modal(self, meta: dict[str, Any]) -> None:
-        LogViewerModal(self, meta)
+        LogViewerModal(self, meta).show()
 
     def _handle_finished(self, summary: dict[str, Any]) -> None:
         self._load_completed_logs_from_disk()
         verdict = summary["verdict"]
-        self.phase_index_label.configure(text="RUN COMPLETE")
-        self.tested_hardware_label.configure(text="")
-        self.phase_label.configure(text=verdict, text_color=ACCENT if verdict == "CERTIFIED STABLE" else DANGER)
-        self.phase_status_label.configure(text="Review the completed phases on the right.")
-        self.phase_progress.configure(progress_color=ACCENT if verdict == "CERTIFIED STABLE" else DANGER)
+        stable = verdict == "CERTIFIED STABLE"
+        self.phase_index_label.setText("RUN COMPLETE")
+        self.tested_hardware_label.setText("")
+        self._show_phase_title(verdict, "accent" if stable else "danger")
+        self.phase_status_label.setText("Review the completed phases on the right.")
+        self.phase_progress.set_tone("accent" if stable else "danger")
         self.phase_progress.set(1.0)
-        self.countdown_label.configure(text="DONE")
-        self.full_matrix_countdown_label.configure(text="DONE")
+        self.countdown_label.setText("DONE")
+        self.full_matrix_countdown_label.setText("DONE")
         self._set_dashboard_controls(session_running=False)
         report_path = summary.get("report_path", "")
         report_error = summary.get("report_error", "")
@@ -3330,39 +2467,51 @@ class StressTesterApp(ctk.CTk):
             message += "\n\nCertificate generation was disabled for this run."
         if summary.get("run_id"):
             message += f"\n\nRun artifacts:\n{self.root_path / 'results' / summary['run_id']}"
-        # Defer the modal so the event pump is not blocked inside its nested wait loop.
-        if report_error:
-            self.after(50, lambda: self._show_warning("Diagnostics Complete", message))
-        else:
-            self.after(50, lambda: self._show_info("Diagnostics Complete", message))
+        # Shown from the event loop rather than from inside the event pump, which keeps running under it.
+        show = self._show_warning if report_error else self._show_info
+        after(50, self, lambda: show("Diagnostics Complete", message))
 
     def _handle_aborted(self, message: str) -> None:
         self.current_summary = None
         self._append_console(f"[STATUS] {message}")
-        self.phase_index_label.configure(text="RUN STOPPED")
-        self.tested_hardware_label.configure(text="")
-        self.phase_label.configure(text=display_case("Session aborted"), text_color=WARNING)
-        self.phase_status_label.configure(text="Review the engine output and any completed phases.")
-        self.phase_progress.configure(progress_color=WARNING)
-        self.countdown_label.configure(text="--:--")
-        self.full_matrix_countdown_label.configure(text="--:--")
+        self.phase_index_label.setText("RUN STOPPED")
+        self.tested_hardware_label.setText("")
+        self._show_phase_title(display_case("Session aborted"), "warning")
+        self.phase_status_label.setText("Review the engine output and any completed phases.")
+        self.phase_progress.set_tone("warning")
+        self.countdown_label.setText("--:--")
+        self.full_matrix_countdown_label.setText("--:--")
         self._set_dashboard_controls(session_running=False)
 
     def _set_dashboard_controls(self, session_running: bool) -> None:
-        self.abort_button.configure(state="normal" if session_running else "disabled")
-        # Primary styling only when it is the next step, so it does not look clickable during a run.
-        self.back_to_setup_button.configure(
-            state="disabled" if session_running else "normal",
-            fg_color=CARD_HOVER if session_running else ACCENT,
-        )
+        self.abort_button.setEnabled(session_running)
+        self.back_to_setup_button.setEnabled(not session_running)
 
-    def _on_close(self) -> None:
-        if self.orchestrator.is_session_running() and not self._ask_yes_no(
+    def close_without_asking(self) -> None:
+        """Close on a signal (Ctrl+C in the terminal, the session ending): stop the run and go."""
+        self._close_without_asking = True
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._close_without_asking and self.orchestrator.is_session_running() and not self._ask_yes_no(
             "Abort Diagnostics",
             "A diagnostics session is running. Closing the app will abort it and no certificate will be generated.",
             confirm_label="Abort And Close",
             cancel_label="Keep Running",
         ):
+            event.ignore()
             return
+        self._event_pump.stop()
+        self.close_core_checklist()
         self.orchestrator.shutdown()
-        self.destroy()
+        event.accept()
+
+
+def run(root_path: Path) -> int:
+    """Open the app's window and run until it is closed. Returns the exit code."""
+    window = StressTesterApp(root_path)
+    for number in (signal.SIGINT, signal.SIGTERM):
+        # Python acts on a signal the next time it runs, which the event pump makes soon.
+        signal.signal(number, lambda *_args: window.close_without_asking())
+    window.showMaximized()
+    return QApplication.instance().exec()

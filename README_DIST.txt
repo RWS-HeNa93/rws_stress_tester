@@ -29,6 +29,7 @@ QUICK START
    CPU Temperature and GPU Temperature must be assigned, or the thermal kill switch cannot
    protect the hardware.
 5. Switch on the tests to run, set minutes for each, and press Start diagnostics.
+   CPU and RAM have an Advanced button for choosing their routines (see ADVANCED).
 6. When the run ends, read the verdict, open any failed phase's log, and collect the PDF
    from the reports\ folder.
 
@@ -39,13 +40,15 @@ Phases always run in this order: CPU, RAM, GPU, VRAM, Storage (R), Storage (W), 
 Each card has Time (min) plus the fields below.
 
 CPU
-  y-cruncher with 2 GB of memory. Tests, most valuable first:
-  SFTv4, BKT, VT3, SNT, SVT, N63. Covers peak boost clocks, maximum heat and power, larger
-  working sets, and the load changes between tests. Finds unstable core voltage, boost and
-  Curve Optimizer / undervolt settings.
+  y-cruncher with 2 GB of memory. Routines, most valuable first:
+  SFTv4, BKT, Core cycling, VT3, SNT, SVT, N63. Core cycling loads one core at a time, the
+  rest of them every core at once. Covers maximum heat and power, high all-core clocks, every
+  core's own highest boost clock, larger working sets, and the load changes between routines.
+  Finds unstable core voltage, boost and Curve Optimizer / undervolt settings.
+  One more routine, Single core, runs only when chosen under Advanced (see ADVANCED).
 
 RAM  - Fill to (%) and Safety margin (GB): how full the memory gets during the test
-  y-cruncher tests VT3, FFTv4, N63 with enough memory to bring the whole system's memory
+  y-cruncher routines VT3, FFTv4, N63 with enough memory to bring the whole system's memory
   use to the Fill to percentage (default 90%), while always leaving at least the safety
   margin free for Windows and this app (default 2 GB). The amount is worked out when the
   phase starts, from what is in use at that moment, and shown in the console.
@@ -76,13 +79,23 @@ PSU
   y-cruncher's maximum-power tests (SFTv4, SNT, SVT) and FurMark at the same time, for the
   highest combined power draw.
 
-Short tests run fewer y-cruncher tests
-  Each y-cruncher test needs a minimum time to be useful: CPU and PSU 1 minute, RAM 2 minutes.
-  Short phases keep only the most valuable tests that fit:
-    CPU: 1 min = SFTv4 only, 6 min or more = all six
+Short tests run fewer y-cruncher routines
+  This is the automatic schedule, used unless routines are chosen under Advanced.
+  Each routine needs a minimum time to be useful: CPU and PSU 1 minute, RAM 2 minutes, and
+  Core cycling 10 seconds per core (1 minute for up to 6 cores, 160 seconds for 16).
+  Short phases keep only the most valuable routines that fit:
+    CPU: 1 min = SFTv4 only, 2 min = SFTv4 and BKT, then Core cycling as soon as the phase
+         has room for it (3 min with 6 cores, 4 min with 8, 5 min with 16), then VT3, SNT,
+         SVT and N63; all seven from 7 minutes (10 with 16 cores)
     RAM: under 4 min = VT3 only (it uses all the memory chosen), 4-5 min = VT3 and FFTv4,
          6 min or more = all three
-  The time is shared evenly between the chosen tests (at most 5 minutes each, then they repeat).
+  The time is shared evenly between them. Where an even share would not go round the cores,
+  Core cycling gets the time it needs and the others share the rest.
+  A CPU phase with Core cycling starts with it, while the processor is still cool and its
+  cores boost the highest, one core after the other. Then the all-core routines take turns
+  (at most 5 minutes each, then they repeat). The dashboard, the log and the result name the
+  core, as described under ADVANCED.
+  The PSU phase runs its all-core routines only, as before.
 
 End of a phase
   When the time is up, the timer shows FINISHING while the engines get a short grace period to
@@ -91,6 +104,110 @@ End of a phase
 Warnings before the run starts
   - GPU, VRAM or PSU longer than 5 minutes: FurMark is extremely heavy; confirm to continue.
   - CPU or GPU temperature sensor not assigned: the thermal kill switch cannot protect it.
+
+
+ADVANCED: CHOOSING CPU AND RAM ROUTINES
+---------------------------------------
+The Advanced button next to CPU and RAM unfolds the phase's routines. The "i" button next to
+each routine says what it loads and what it tests the most.
+
+Automatic (default)
+  The app picks the routines for the minutes set on the phase, as described above. The list
+  shows which ones that is and how long each gets; it changes as you change the minutes.
+  Core cycling is part of it when the phase has room for 10 seconds per core; Single core
+  never is.
+
+Custom
+  Tick the routines to run and give each its own minutes. They run from top to bottom, one
+  after the other, and the phase lasts as long as they add up to (its Time field then shows
+  the sum and cannot be edited). Custom starts from what Automatic would run. Switching back
+  to Automatic keeps the choice for later; presets save it.
+  Before each routine y-cruncher allocates its memory, which takes seconds on the CPU phase
+  and up to a minute for a large RAM test. That time comes out of the routine's minutes; only
+  the first routine gets its full time, so the phase can end that much late.
+
+  CPU routines            Load                              Tests the most
+  ----------------------  --------------------------------  -------------------------------
+  SFTv4                   vector maths in the cache         core voltage at maximum heat
+                                                            and power, cooling
+  BKT                     light scalar maths                high all-core clocks: undervolt
+                                                            and Curve Optimizer offsets
+  Core cycling            each core in turn, the rest       every core's highest boost
+                          idle                              clock; finds the one bad core
+  VT3                     vector maths, larger data         cores, cache and memory together
+  SNT                     vector integer maths in cache     integer units at full power
+  SVT                     vector maths in cache, second     full power with another
+                          algorithm                         instruction mix
+  N63                     vector integer maths, larger      integer units with memory
+                          data                              traffic
+  Single core             one core, the rest idle           that core's highest boost clock
+
+  RAM routines
+  ----------------------  --------------------------------  -------------------------------
+  VT3                     fills all the memory under test   faults anywhere in the range
+  FFTv4                   heaviest traffic on a few GB      timings, memory controller
+  N63                     integer transform, large memory   a different access pattern
+
+Single core and Core cycling
+  All-core routines never show how a core behaves alone: with one core busy and the others
+  idle, the processor raises that core to its highest clock and voltage. An undervolt or
+  Curve Optimizer offset that is too aggressive for one core fails there first, and such a
+  machine can pass every all-core routine.
+  - Both load one hardware thread of a core with BKT (highest clock) and SFTv4 (highest
+    power) in turns of up to a minute.
+  - Single core keeps one core loaded for the whole time. Core: Auto is the core the
+    processor ranks as its fastest; or choose a core, for example one that Core cycling
+    reported.
+  - Core cycling loads every core in turn for an equal share of the time, in turns of at most
+    2 minutes; with more time the cores are visited again. It needs at least 10 seconds per
+    core (1 minute for 6 cores, 3 minutes for 16), and Start says so when the time is too
+    short. The turns are kept on the phase's clock, so a turn can come out a second or two
+    shorter or longer than its share.
+  - Cores (Core cycling, under Custom): which cores are gone round. The button opens a list
+    with a check mark per core, and All and None; tick the cores to test and press Done (or
+    click anywhere else). The button then names them ("0-2, 5", or "21 of 32" when the list
+    is long). All cores are ticked to begin with.
+    - Only the ticked cores are loaded and share the time, so fewer cores need less of it:
+      2 cores at 10 seconds each fit in 1 minute on any processor. At least one core must be
+      ticked. One ticked core is loaded for the whole time, like Single core.
+    - The numbers are the processor's own, as in the logs: ticking cores 1 and 4 tests
+      "core 1 (CPU 2)" and "core 4 (CPU 8)" on a processor with two threads per core.
+    - A preset keeps the ticked cores by number. Loaded on a processor with fewer cores, it
+      keeps the ones that exist there; if none of them do, all cores are ticked.
+  - Per core (Core cycling, under Custom): how long a core is loaded before the next one
+    takes over. Auto divides the time as described above. A number of seconds, 10 or more,
+    sets the turn instead: the cores are gone round in turns of that length until the
+    routine's time is up. 10 seconds per core for 2 minutes switches quickly and visits
+    6 cores twice. Pick a suggestion from the list or type a number.
+    - Every ticked core must get one turn: 6 cores at 30 seconds each need 3 minutes. The
+      row shows what the settings come to ("4 cores of 6, 10s each, 3 rounds"), or what is
+      missing.
+    - When the time is not a whole number of rounds, the last round stops when the time is
+      up, so the first cores get one turn more than the last ones.
+    - A set turn is never shortened. Moving to the next core takes about a quarter of a
+      second, which is added to the phase: 2 minutes of 10-second turns end about 3 seconds
+      late.
+  - Cores are numbered from 0 in the order Windows lists them. "core 3 (CPU 6)" is the fourth
+    core, loaded on logical CPU 6 (as Task Manager numbers the logical processors).
+
+What a run shows, with chosen routines or with Core cycling in an automatic phase
+  - The dashboard names the routine under the phase title, and the core for the two
+    single-core routines.
+  - A routine with an error fails the phase, and the next routine still runs: the result
+    says which routines failed. For Single core and Core cycling it names the cores, e.g.
+    "errors while a single core was under load, on core 3 (CPU 6)", and the other cores are
+    still tested.
+  - A run in which y-cruncher disappears before reaching its end (its program crashed or was
+    killed) fails that routine and core too, even in the last seconds of a turn:
+    "y-cruncher stopped without finishing its test".
+  - The phase log ends with a "Routine results" list. Each routine is a y-cruncher run of its
+    own (Core cycling: one per core and turn); the log marks where each starts.
+  - If the PC crashes or restarts, the next launch names the routine and the core that was
+    running at that moment.
+  - The certificate lists chosen routines and their minutes under the test's name, with
+    Core cycling's cores and time per core when they were set ("Core cycling 2 min (cores
+    1, 4; 10 s per core)"), and says that the operator chose them. An automatic phase is
+    listed as before, by its name only.
 
 
 WHAT FAILS A PHASE
@@ -102,7 +219,8 @@ phase log and listed on the certificate.
   -------------------------------------------  ------------------------------------------------
   y-cruncher reports a wrong result            CPU (cpu/psu phase) or RAM/memory controller
                                                (ram phase): overclock, undervolt, XMP/EXPO,
-                                               voltages, cooling
+                                               voltages, cooling. With one core loaded: that
+                                               core's Curve Optimizer / undervolt offset
   FurMark artifact found                       GPU core (gpu/psu) or video memory (vram):
                                                overclock, cooling, failing card
   Uncorrected WHEA hardware error in the       CPU, RAM or PCIe instability: overclock,
@@ -151,6 +269,8 @@ After a crash or power loss
   Windows recorded since that phase started: blue screen code, unexpected power loss,
   uncorrected WHEA errors, followed by any warnings worth checking. A reconstructed
   run_summary.json is saved in that run's folder.
+  - The app tells a Windows restart apart from the app itself being closed or killed while
+    Windows kept running.
 
 
 SCREENS AND WINDOWS
@@ -160,7 +280,7 @@ Setup screen
   - Retro / Modern: switches the look between the green terminal skin (default) and a neutral
     modern one. The choice is saved in settings.json; it cannot be changed during a run.
   - Test phases: one row per test. Switch a row on to include it; the total time is shown
-    at the top of the list.
+    at the top of the list. Advanced (CPU and RAM) unfolds the routines, see ADVANCED.
   - Presets: save the current setup under a name (Save as), re-apply the selected preset
     (Load), Delete it, or Reset to defaults. Presets are saved in presets.json.
   - Certificate: create a PDF certificate when the run ends, logo (from Logotypes\),
@@ -206,6 +326,12 @@ Dashboard (after Start diagnostics)
     phases. Back to setup is available once the run has ended.
   - At the end the verdict is shown: CERTIFIED STABLE or UNSTABLE.
 
+High-resolution screens
+  The interface follows Windows' display scaling (Settings > System > Display > Scale). To
+  make it larger or smaller than that, set "ui_scaling" in settings.json (for example 1.25:
+  a factor on top of Windows' scaling, 0 for none), or set the environment variable
+  RWS_UI_SCALE=1.25 before starting the app.
+
 
 FILES
 -----
@@ -216,7 +342,7 @@ Folder layout
   THIRD_PARTY_NOTICES.md   licenses of the bundled tools and libraries
   licenses\           third-party license texts
   settings.json       logo, certificate details, sensor assignments, thermal limits, skin,
-                      event log warnings on/off
+                      event log warnings on/off, interface scale
   presets.json        saved presets
   Engines\            the test tools - do not change or remove
   Logotypes\          put certificate logos (.png, .jpg) here

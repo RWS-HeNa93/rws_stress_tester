@@ -1,0 +1,29 @@
+PySide6-Essentials and shiboken6 (Qt for Python), with the Qt 6 libraries inside the PySide6
+wheel
+
+Copyright (C) The Qt Company Ltd. and other contributors.
+
+Qt for Python and Qt are offered under the GNU Lesser General Public License version 3, the GNU
+General Public License version 2 or 3, or a commercial license from The Qt Company. RWS Stress
+Tester uses them under the LGPL version 3, as unmodified dynamic libraries (DLLs) taken from the
+wheels published on PyPI. requirements.txt does not pin versions, so a package contains the
+release that was newest when it was built.
+
+License texts
+  ../LGPL-3.0.txt   GNU Lesser General Public License, version 3
+  ../GPL-3.0.txt    GNU General Public License, version 3, which the LGPL builds on
+
+Source code
+  Qt for Python (PySide6, shiboken6)   https://code.qt.io/cgit/pyside/pyside-setup.git/
+  Qt                                   https://code.qt.io/  and  https://download.qt.io/
+
+Qt contains code from other projects under their own, mostly permissive, licenses (ICU, HarfBuzz,
+FreeType, libpng, libjpeg-turbo, zlib, PCRE2 and others). They are listed, with their license
+texts, at https://doc.qt.io/qt-6/licenses-used-in-qt.html
+
+Using another build of these libraries
+  RWS Stress Tester's own code is under the MIT License and is public together with everything
+  that builds the package. RWS_StressTester.exe unpacks the Qt DLLs into a temporary folder when
+  it starts and loads them from there. From source the app runs with whichever PySide6 is
+  installed in its environment (pip install -r requirements.txt), and build.bat packs that one
+  into RWS_StressTester.exe.

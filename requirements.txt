@@ -1,4 +1,4 @@
-customtkinter
+PySide6-Essentials
 Pillow
 psutil
 pythonnet

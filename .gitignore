@@ -10,13 +10,13 @@ venv/
 build/
 dist/
 *.spec
-_ctk_find.py
-_ctk_path.txt
 
-# Runtime output
+# Runtime output (settings and presets are written by the app; build.bat puts empty ones in the package)
 results/
 reports/
 test_state.json
+settings.json
+presets.json
 *.tmp
 
 # Engine runtime files written next to the engines

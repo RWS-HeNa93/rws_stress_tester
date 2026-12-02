@@ -1,7 +1,6 @@
+import importlib.util
 import sys
 from pathlib import Path
-
-from ui import StressTesterApp
 
 
 def _get_root() -> Path:
@@ -18,8 +17,15 @@ def _get_root() -> Path:
 
 
 def main() -> None:
-    app = StressTesterApp(_get_root())
-    app.mainloop()
+    if importlib.util.find_spec("PySide6") is None:
+        sys.exit(
+            "PySide6 (Qt for Python) is not installed. Install the app's packages with:\n"
+            "  .venv\\Scripts\\pip install -r requirements.txt"
+        )
+
+    from ui import run
+
+    sys.exit(run(_get_root()))
 
 
 if __name__ == "__main__":

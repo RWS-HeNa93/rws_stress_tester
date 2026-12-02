@@ -23,6 +23,7 @@ engine crashes or hardware errors logged by Windows.
 - [Download](#download)
 - [Quick start](#quick-start)
 - [What it tests](#what-it-tests)
+- [CPU and RAM routines](#cpu-and-ram-routines)
 - [How a run passes or fails](#how-a-run-passes-or-fails)
 - [Documentation](#documentation)
 - [Building from source](#building-from-source)
@@ -51,6 +52,8 @@ needs to be installed.
    and a live value, fix any that look wrong, and click **Approve**. **CPU Temperature** and
    **GPU Temperature** must be assigned, or the thermal kill switch cannot protect the hardware.
 5. Switch on the tests you want, set the minutes for each, and press **Start diagnostics**.
+   CPU and RAM have an **Advanced** section for choosing their routines (see
+   [CPU and RAM routines](#cpu-and-ram-routines)).
 6. When the run ends, read the verdict (**CERTIFIED STABLE** or **UNSTABLE**) and collect the PDF
    certificate from the `reports\` folder.
 
@@ -60,12 +63,56 @@ Phases always run in this order. Each one can be switched on or off and given it
 
 | Phase | Engine | Finds |
 |---|---|---|
-| **CPU** | y-cruncher (SFTv4, BKT, VT3, SNT, SVT, N63) | Unstable core voltage, boost and Curve Optimizer / undervolt settings |
+| **CPU** | y-cruncher (SFTv4, BKT, VT3, SNT, SVT, N63 on all cores; Core cycling, one core at a time; on request Single core) | Unstable core voltage, boost and Curve Optimizer / undervolt settings |
 | **RAM** | y-cruncher (VT3, FFTv4, N63) filling memory to the percentage you choose, with a safety margin kept free | Unstable XMP/EXPO, timings, memory controller and SoC voltage |
 | **GPU** | FurMark with its artifact scanner | GPU core instability, cooling problems, failing cards |
 | **VRAM** | FurMark while filling the video memory you choose and reading it back every frame | Faulty or overheating video memory |
 | **Storage (R) / (W)** | DiskSpd, random 64 KB I/O, 4 threads × 32 outstanding I/Os | Failing drives, cables and controllers |
 | **PSU** | y-cruncher's maximum-power tests and FurMark at the same time | Power delivery under the highest combined load |
+
+## CPU and RAM routines
+
+A CPU or RAM phase is made of y-cruncher tests, called routines in the app. Each row has an
+**Advanced** section that lists them, with an **i** button per routine saying what it loads and
+what it tests the most.
+
+- **Automatic** (default): the phase runs the most valuable routines that fit its minutes and
+  shares the time between them (`automatic_plan` in `routines.py`). The list shows what the
+  schedule picks. The all-core routines are one y-cruncher run that rotates them. The CPU ranking
+  is SFTv4, BKT, Core cycling, VT3, SNT, SVT, N63: Core cycling takes part once the phase has room
+  for 10 seconds per core (3 minutes with 6 cores, 5 with 16) and then runs first, while the
+  processor is cool and boosts the highest.
+- **Custom**: the operator ticks routines and gives each its own minutes. They run one after the
+  other, each as its own y-cruncher run, and the phase lasts as long as they add up to. Presets
+  save the choice, and the certificate lists the routines under the test's name.
+
+Two CPU routines load one core at a time:
+
+| Routine | Load | Finds | Runs |
+|---|---|---|---|
+| **Core cycling** | Every core in turn for an equal share of the time, in turns of 10 seconds to 2 minutes; under Custom, "Cores" limits it to the cores ticked in a drop-down list and "Per core" sets the length of a turn instead (10 seconds per core for 2 minutes goes twice round 6 cores) | The one core whose Curve Optimizer or undervolt offset is too aggressive | Automatic and Custom |
+| **Single core** | One core (Auto: the one Windows ranks fastest, or a chosen one), the rest idle | Instability at that core's highest boost clock and voltage | Custom only |
+
+All-core routines never reach that state: with every core busy, none boosts to its single-core
+peak. Both routines run BKT (highest clock) and SFTv4 (highest power) on one hardware thread of
+the core.
+
+How it works: y-cruncher's `stress` command line always loads every core, so these runs use a
+y-cruncher configuration file instead (`LogicalCores : [6]`, written into the run's `logs\`
+folder and started with `y-cruncher config <file>`); y-cruncher pins its worker thread to that
+logical processor. Cores come from Windows' `GetSystemCpuSetInformation` (`cpu_cores` in
+`sysinfo.py`): the logical processors that share a core, and the efficiency and scheduling classes
+with which Windows ranks the performance cores of hybrid processors and the favoured cores that
+boost the highest.
+
+A routine that reports an error fails the phase, and the following routines still run, so the
+result says which routines, and for the two single-core routines which cores, had errors. After
+a crash or restart the next launch names the routine and core that were running.
+
+y-cruncher's launcher can exit with code 0 after a failed test, so these runs are judged by their
+output: a wrong result by the lines y-cruncher prints for it (`Checksum Mismatch`,
+`Error(s) encountered on logical core N`, `Running BKT: Failed`), and a run whose program crashed
+or was killed by the missing `Test Finished` line that every completed run ends with.
 
 ## How a run passes or fails
 
@@ -78,7 +125,8 @@ A phase fails if:
 - a temperature goes over the thermal limit. The limits can be lowered but never raised above the
   built-in ceilings (CPU 105 °C, GPU 95 °C)
 - the PC restarts or loses power. The next launch marks the phase **FAILED (System Crash)** and
-  shows what Windows recorded, such as the blue screen code or WHEA errors
+  shows what Windows recorded, such as the blue screen code or WHEA errors. It also tells a
+  Windows restart apart from the app being closed or killed while Windows kept running
 
 Milder Windows events, such as corrected WHEA errors, NVIDIA/AMD driver errors and disk, NVMe or
 file system errors, are shown in yellow in the console and phase logs as worth checking. They do
@@ -119,7 +167,8 @@ You need Windows 10 or 11 (64-bit) and about 1 GB of free space.
    build.bat
    ```
    `build.bat` installs PyInstaller into `.venv`, builds a single `.exe`, and assembles the package.
-   It waits for a key press at the end.
+   It waits for a key press at the end. The interface is Qt Widgets through PySide6, which pip
+   installs with Qt inside; nothing else is needed.
 
 4. **The result is `dist\RWS_StressTester\`.** That whole folder is the app:
    ```
@@ -143,9 +192,9 @@ rebuild.
 ### Build it with GitHub Actions
 
 Every push runs [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) on a
-Windows machine. It follows the same steps as above, checks that the package contains the `.exe`,
-the engines and the license files, and uploads `dist\RWS_StressTester\` as an artifact (kept for 30
-days).
+Windows machine. It runs the unit tests, follows the same steps as above, checks that the package
+contains the `.exe`, the engines and the license files, and uploads `dist\RWS_StressTester\` as an
+artifact (kept for 30 days).
 
 To get it: **Actions** tab → the run → **Artifacts** at the bottom of the page. To build without
 pushing, open **Build Windows package** in the Actions tab and press **Run workflow**. Unblock the
@@ -161,8 +210,27 @@ After steps 1–3 above (`build.bat` is not needed), open Command Prompt **as ad
 ```
 
 Administrator rights are needed to read hardware sensors. The app uses `Engines\` and writes
-`settings.json`, `presets.json`, `results\` and `reports\` in the project folder; `results\` and
-`reports\` are ignored by git.
+`settings.json`, `presets.json`, `results\` and `reports\` in the project folder; all four are
+ignored by git.
+
+On a high-resolution screen the interface follows Windows' display scaling. `"ui_scaling"` in
+`settings.json` (for example 1.25) or the environment variable `RWS_UI_SCALE` makes it larger or
+smaller than that.
+
+### Tests
+
+```batch
+.venv\Scripts\pip install pyflakes
+.venv\Scripts\python -m pyflakes main.py orchestrator.py routines.py sysinfo.py ui.py ui_dialogs.py ui_theme.py ui_widgets.py report_gen.py telemetry.py eventlog.py tests
+set QT_QPA_PLATFORM=offscreen
+.venv\Scripts\python -m unittest discover -s tests -t .
+```
+
+The tests need no hardware sensors, engines or administrator rights: a short Python script stands
+in for y-cruncher, the processor's cores come from sample `GetSystemCpuSetInformation` records,
+and the interface tests build the app's windows without showing them (Qt's offscreen platform).
+They also run on Linux and macOS with the packages installed, which helps when working on the
+code away from a Windows PC.
 
 ### Deploy to a test machine
 
@@ -176,16 +244,21 @@ Administrator rights are needed to read hardware sensors. The app uses `Engines\
 | Path | What it is |
 |------|------------|
 | `main.py` | Entry point: starts the UI |
-| `ui.py` | CustomTkinter interface: setup screen, dashboard, dialogs, log viewer |
+| `ui.py` | Qt Widgets interface (PySide6): the app's window with the setup screen and the dashboard, and what ties them to the orchestrator |
+| `ui_theme.py` | The two skins: colours, the Qt style sheet built from them, fonts |
+| `ui_widgets.py` | The themed widgets the screens are made of, and the form values they share |
+| `ui_dialogs.py` | Messages and questions, the logo picker, the log viewer, sensor assignment, thermal limits |
 | `orchestrator.py` | Runs the session: builds engine commands, runs phases, reads engine output, decides pass/fail, writes logs and summaries |
+| `routines.py` | CPU and RAM routines: what each one tests, the automatic schedule, chosen routines and the y-cruncher runs they become |
+| `sysinfo.py` | Processor name and cores, video memory, drives to test, boot time |
 | `telemetry.py` | Sensor readings through LibreHardwareMonitor (pythonnet); feeds the thermal kill switch |
 | `eventlog.py` | Watches the Windows System log for hardware errors, driver resets and storage errors during each phase |
 | `report_gen.py` | PDF certificate (reportlab) |
 | `Engines\` | Bundled third-party tools, shipped unchanged except y-cruncher's runtime DLLs (see below) and without debugging symbols (`.pdb`) or LibreHardwareMonitor's saved GUI settings |
-| `settings.json`, `presets.json` | Empty defaults copied into the package |
+| `tests\` | Unit tests |
 | `README_DIST.txt` | Operator guide, shipped as `README.txt` |
 | `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses\` | License for this project and for the bundled third-party software, shipped in the package |
-| `build.bat` | Builds the `.exe` and assembles `dist\RWS_StressTester\` |
+| `build.bat` | Builds the `.exe` and assembles `dist\RWS_StressTester\`, with empty `settings.json` and `presets.json` |
 | `.github/workflows/build-windows.yml` | The same build on GitHub Actions |
 | `.github/scripts/` | Checks the workflow runs: telemetry loads from a downloaded ZIP and its sensor session can be reopened |
 
@@ -208,8 +281,8 @@ PATH** ticked, or use `py -3.12 -m venv .venv` instead.
 **`pip install` fails on pythonnet**: the Python version is too new for pythonnet. Install Python
 3.12, delete `.venv`, and repeat step 3.
 
-**`No module named tkinter` or the UI does not open**: use the python.org installer, which includes
-tkinter.
+**`PySide6 (Qt for Python) is not installed`**: run `.venv\Scripts\pip install -r requirements.txt`
+in the project folder.
 
 **The built app is flagged by anti-virus**: PyInstaller apps are sometimes flagged by mistake. Add an
 exclusion for the `RWS_StressTester` folder.

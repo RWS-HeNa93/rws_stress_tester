@@ -26,6 +26,23 @@ from eventlog import (
     query_hardware_events,
 )
 from report_gen import build_stability_report
+from routines import (
+    ALL_CORES,
+    AUTOMATIC,
+    AUTOMATIC_TITLE,
+    PER_CORE_MEMORY_BYTES,
+    ROUTINES,
+    RoutineSelection,
+    RoutineStep,
+    check_selection,
+    describe_selection,
+    find_routine,
+    plan_steps,
+    select_ycruncher_tests,
+    test_names,
+    ycruncher_stress_config,
+)
+from sysinfo import cpu_cores, detect_cpu_name, read_boot_time
 from telemetry import (
     CPU_TEMP_LIMIT_C,
     GPU_TEMP_LIMIT_C,
@@ -74,25 +91,6 @@ DISKSPD_MAX_LATENCY_PATTERN = re.compile(r'^\s*max\s*\|(.*)$', re.IGNORECASE)
 # even when no I/O error is reported. Far above what a healthy drive needs even at queue depth 128.
 STORAGE_STALL_MS = 10_000.0
 
-# y-cruncher stress schedules, ranked by how much each test contributes. Short phases keep only the
-# top-ranked tests so each one still gets YCRUNCHER_MIN_SLICE_SECONDS (see select_ycruncher_tests).
-YCRUNCHER_SCHEDULES: dict[str, tuple[str, ...]] = {
-    # Core/voltage stability:
-    # SFTv4      in-cache FFT, maximum heat and power; catches the most core instability
-    # BKT        light scalar work at peak boost clocks, where undervolts / Curve Optimizer fail
-    # VT3        larger working set, vector float
-    # SNT, SVT   more in-cache maximum-power work with different instruction mixes
-    # NTT63      larger working set, vector integer
-    # Switching between tests also produces load transients that expose weak voltage regulation.
-    "cpu": ("SFTv4", "BKT", "VT3", "SNT", "SVT", "NTT63"),
-    # Memory/IMC stability: VT3 comes first because it fills the whole -M allocation, so even a short
-    # phase reaches every gigabyte under test. FFTv4 is the most sensitive to unstable RAM timings,
-    # memory-controller and fabric settings, but floating-point precision caps its working set at a
-    # few GB whatever -M is (about 2 GB measured with -M:11571m); NTT63 adds another access pattern.
-    "ram": ("VT3", "FFTv4", "NTT63"),
-    # Maximum sustained CPU power alongside FurMark: in-cache tests only, no memory stalls.
-    "psu": ("SFTv4", "SNT", "SVT"),
-}
 # RAM phase size: y-cruncher gets enough memory to bring the whole system to RAM_FILL_PERCENT of
 # physical memory, worked out when the phase starts, but never so much that less than the safety
 # margin stays free for Windows and this app (running out pages to disk and stalls or fails the test).
@@ -101,11 +99,6 @@ RAM_FILL_PERCENT_RANGE = (10.0, 100.0)
 RAM_SAFETY_MARGIN_GB = 2.0
 RAM_SAFETY_MARGIN_MIN_GB = 0.5
 RAM_TEST_MIN_GB = 1.0
-# Each test needs several verified iterations (and some heat soak) to be worth running; large-memory
-# RAM iterations take much longer than in-cache CPU ones.
-YCRUNCHER_MIN_SLICE_SECONDS = {"cpu": 60, "ram": 120, "psu": 60}
-# The order y-cruncher itself runs enabled tests in; used to list the selected tests in run order.
-YCRUNCHER_RUN_ORDER = ("BKT", "BBP", "SFTv4", "SNT", "SVT", "FFTv4", "NTT63", "VT3")
 
 # FurMark --furmark-vram-test-gb sizes (OpenGL demo only). The VRAM phase fills this much video
 # memory with FurMark data while rendering, so faulty memory shows up as artifacts or a driver crash.
@@ -127,8 +120,27 @@ STDERR_PREFIX = "[STDERR] "
 # Log lines for things worth checking that do not fail the test, shown in yellow.
 WARNING_NOTE_PREFIX = "[APP] WARNING: "
 
-# y-cruncher -D is the per-algorithm duration; -TL bounds the whole stress run.
-YCRUNCHER_PER_TEST_SECONDS = 300
+# A phase made of several y-cruncher runs (chosen routines, core cycling):
+# - y-cruncher prints some hundred lines about the machine before every run; the phase log keeps
+#   them for the first run only, and for the others starts where the test itself does.
+YCRUNCHER_RUN_START = "Allocating Memory"
+# - y-cruncher counts its time limit from the moment it starts testing, which is after it has
+#   allocated its memory (seconds for a few GB, a minute for a large RAM test) and printed this.
+#   A run's time is counted from there too, so it finishes its last test instead of being stopped
+#   in the middle of it; the runs after it start that much later and are shortened to fit.
+YCRUNCHER_TEST_START = "Iteration: 0"
+# - y-cruncher's launcher exits with code 0 whatever happens: after a wrong result (which it
+#   reports in lines the app flags) and also when the binary doing the work crashes or is killed,
+#   which can leave nothing but the shell's "Killed" in the output. What every run that got to its
+#   end prints, pass or fail, is this line; a run that exits without it did not finish. Turns of a
+#   few seconds leave no room for judging that by how early the run ended.
+YCRUNCHER_RUN_END = "Test Finished"
+# - How long to wait for the last output of a run that has exited, before judging it.
+RUN_OUTPUT_WAIT_SECONDS = 2.0
+# - A run is never planned shorter than this, however late the runs before it finished.
+STEP_MIN_SECONDS = 5
+# - The summary of a phase names this many commands; the phase log has them all.
+MAX_COMMANDS_LISTED = 3
 # Engines finish on their own slightly after the phase deadline (startup time, DiskSpd warmup,
 # final summaries). Give them this long to exit cleanly before they are killed.
 PROCESS_EXIT_GRACE_SECONDS = 60
@@ -143,11 +155,16 @@ ENGINE_EXIT_GRACE_SECONDS = {
 }
 # An engine that exits this many seconds before the phase deadline did not run the full test.
 PREMATURE_EXIT_TOLERANCE_SECONDS = 5
+# How often a phase looks whether its engines have exited (the dashboard is updated once a second).
+ENGINE_POLL_SECONDS = 0.25
 # How long the log writer keeps draining engine output after the phase has been stopped.
 MONITOR_DRAIN_SECONDS = 5.0
 PROCESS_KILL_WAIT_SECONDS = 5.0
 
 RUN_ID_PATTERN = re.compile(r"^\d{8}_\d{6}$")
+# Windows works out its boot time from the clock and the time since boot, so the same boot can
+# read a few seconds apart (more after the clock is synchronised). A restart moves it further.
+BOOT_TIME_TOLERANCE_SECONDS = 120
 
 # Windows status codes a process ends with when it crashes or is killed, rather than reporting
 # a failed test itself. Exit codes are shown as negative numbers or huge unsigned ones otherwise.
@@ -221,14 +238,6 @@ def is_error_line(line: str, test_key: str) -> bool:
     return bool(ERROR_PATTERN.search(lowered))
 
 
-def select_ycruncher_tests(test_key: str, duration_seconds: float) -> tuple[str, ...]:
-    """Highest-ranked tests that fit the phase at the minimum slice each, in y-cruncher's run order."""
-    ranked = YCRUNCHER_SCHEDULES[test_key]
-    fit = int(duration_seconds // YCRUNCHER_MIN_SLICE_SECONDS[test_key])
-    selected = ranked[: max(1, min(len(ranked), fit))]
-    return tuple(sorted(selected, key=YCRUNCHER_RUN_ORDER.index))
-
-
 def ram_test_size_gb(fill_percent: float, safety_margin_gb: float) -> float:
     """Memory for y-cruncher so the system reaches fill_percent in use, leaving safety_margin_gb free."""
     memory = psutil.virtual_memory()
@@ -251,56 +260,32 @@ def _is_storage_stall(line: str) -> bool:
     return False
 
 
-def detect_vram_gb() -> float | None:
-    """Dedicated video memory of the largest display adapter, from the driver's registry entries."""
-    if os.name != "nt":
-        return None
-    import winreg
-
-    class_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
-    largest = 0
-    try:
-        adapters = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_key)
-    except OSError:
-        return None
-    with adapters:
-        index = 0
-        while True:
-            try:
-                name = winreg.EnumKey(adapters, index)
-            except OSError:
-                break
-            index += 1
-            try:
-                with winreg.OpenKey(adapters, name) as adapter:
-                    # qwMemorySize is exact; the older MemorySize value tops out at 4 GB.
-                    for value_name in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
-                        try:
-                            value, _ = winreg.QueryValueEx(adapter, value_name)
-                        except OSError:
-                            continue
-                        if isinstance(value, bytes):
-                            value = int.from_bytes(value[:8], "little")
-                        if isinstance(value, int) and value > 0:
-                            largest = max(largest, value)
-                            break
-            except OSError:
-                continue
-    return largest / (1024 ** 3) if largest else None
+def format_seconds(seconds: float) -> str:
+    """A planned time in words: "5 min", "50 s", "1 min 30 s"."""
+    minutes, rest = divmod(int(round(seconds)), 60)
+    if minutes and rest:
+        return f"{minutes} min {rest} s"
+    return f"{minutes} min" if minutes else f"{rest} s"
 
 
-def detect_cpu_name() -> str:
-    """Processor brand string, e.g. "AMD Ryzen 7 5800X 8-Core Processor" ("" if unavailable)."""
-    if os.name != "nt":
-        return ""
-    import winreg
+def planned_run_seconds(step: RoutineStep, first: bool, window_left: float) -> int:
+    """How long a run of a phase is asked to take when it starts, `window_left` seconds before the
+    end of its window on the phase's clock.
 
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
-            value, _ = winreg.QueryValueEx(key, "ProcessorNameString")
-    except OSError:
-        return ""
-    return " ".join(str(value).split())
+    The first run gets its planned time. A later one gets what is left of its window, so that a
+    phase whose runs finish a little late still ends on time; never more than planned (time a run
+    before it did not use is not its own), and never less than STEP_MIN_SECONDS. A run whose time
+    the operator set (a core's turn) always gets that time: the phase ends later instead.
+    """
+    if first or step.fixed:
+        return step.seconds
+    return max(min(step.seconds, int(round(window_left))), min(step.seconds, STEP_MIN_SECONDS))
+
+
+def engine_name(command: list[str] | str) -> str:
+    """Executable name of an engine command ("y-cruncher.exe", "furmark.exe", "diskspd.exe")."""
+    executable = command[0] if isinstance(command, list) else str(command).split(" ", 1)[0]
+    return Path(executable).name
 
 
 def recommended_vram_test_gb(detected_gb: float | None) -> int:
@@ -322,6 +307,42 @@ class TestDefinition:
     target_drive: str = ""
     gpu_resolution: str = "1280x720"
     vram_gb: int = 0
+    # CPU and RAM: the routines the operator chose, each with its time; empty = the automatic schedule.
+    routines: tuple[RoutineSelection, ...] = ()
+
+
+@dataclass
+class EngineOutput:
+    """Which engine run an output line came from, for the one thread that writes the phase log."""
+
+    step_index: int | None = None  # the run's place in a phase made of several
+    label: str = ""  # added to the issues its lines raise
+    skip_banner: bool = False  # leave out y-cruncher's start-up text, up to YCRUNCHER_RUN_START
+    testing_since: float | None = None  # when y-cruncher started testing (YCRUNCHER_TEST_START), monotonic
+    finished: bool = False  # y-cruncher got to the end of its run (YCRUNCHER_RUN_END)
+
+
+@dataclass
+class PhaseRun:
+    """What a running phase carries from one engine run to the next."""
+
+    test: TestDefinition
+    app_log_path: Path
+    native_log_path: Path | None = None
+    steps: list[RoutineStep] = field(default_factory=list)  # y-cruncher runs of a CPU or RAM phase
+    steps_started: int = 0
+    # Reported run by run: each run is announced, its issues carry its name (and core), and the log
+    # ends with the routines' results. So for chosen routines, and for an automatic CPU phase that
+    # cycles the cores; not for the single run of any other automatic phase.
+    by_run: bool = False
+    commands: list[list[str]] = field(default_factory=list)
+    exit_codes: list[int | None] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # written to the end of the phase log
+    # Engine output and notes on their way to the log writer, and its bookkeeping.
+    lines: queue.Queue[tuple[str, str, EngineOutput | None] | None] = field(default_factory=queue.Queue)
+    done: threading.Event = field(default_factory=threading.Event)
+    streams_attached: int = 0
+    streams_closed: int = 0
 
 
 @dataclass
@@ -374,6 +395,8 @@ class StressOrchestrator:
         self.warnings: list[str] = []         # worth checking, never fail a test
         self._phase_warnings: list[str] = []
         self._phase_engine_errors = 0         # error lines engines printed this phase, listed or not
+        self._phase_failed_steps: set[int] = set()  # runs of a stepped phase that raised an issue
+        self._phase_activity = ""             # what the phase is running right now, for the dashboard
         self.max_cpu_temp = 0.0
         self.max_gpu_temp = 0.0
         self.max_ram_load = 0.0
@@ -448,6 +471,8 @@ class StressOrchestrator:
             "gpu_temp_limit_c": GPU_TEMP_LIMIT_C,
             "event_log_warnings": True,
             "ui_theme": "",  # empty = the UI's default skin
+            # Interface scale, a factor on top of Windows' display scaling (which Qt follows); 0 = none.
+            "ui_scaling": 0.0,
         }
         loaded = self.load_json(self.settings_path, defaults)
         if not isinstance(loaded, dict):
@@ -463,6 +488,11 @@ class StressOrchestrator:
         settings["gpu_temp_limit_c"] = self._normalize_temperature_limit(loaded.get("gpu_temp_limit_c"), GPU_TEMP_LIMIT_C)
         settings["event_log_warnings"] = bool(loaded.get("event_log_warnings", True))
         settings["ui_theme"] = str(loaded.get("ui_theme", "") or "")
+        try:
+            scaling = float(loaded.get("ui_scaling", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            scaling = 0.0
+        settings["ui_scaling"] = scaling if math.isfinite(scaling) and 0.5 <= scaling <= 4.0 else 0.0
 
         mappings = loaded.get("telemetry_mappings")
         if isinstance(mappings, dict):
@@ -547,11 +577,22 @@ class StressOrchestrator:
             payload = {"status": "running", "current_test": "", "run_id": ""}
 
         failures, warnings = self._crash_windows_events(payload)
+        payload["system_restarted"] = self._crash_restarted(payload)
         payload["windows_events"] = failures
         payload["windows_warnings"] = warnings if report_warnings else []
         payload["summary_path"] = self._reconstruct_crashed_run(payload)
         self.clear_state_file()
         return payload
+
+    @staticmethod
+    def _crash_restarted(state: dict[str, Any]) -> bool | None:
+        """True when Windows restarted since the phase began, False when only the app went away,
+        None when unknown (state files from before boot times were recorded)."""
+        recorded = state.get("boot_time")
+        current = read_boot_time()
+        if not isinstance(recorded, (int, float)) or isinstance(recorded, bool) or not recorded or not current:
+            return None
+        return abs(current - float(recorded)) > BOOT_TIME_TOLERANCE_SECONDS
 
     @staticmethod
     def _crash_windows_events(state: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -583,7 +624,15 @@ class StressOrchestrator:
 
         test_key = str(state.get("current_test", "") or "")
         label = self._test_catalog().get(test_key, test_key or "Unknown test")
-        crash_note = f"System crash detected during {label}. Run summary reconstructed on next application launch."
+        step = str(state.get("current_step", "") or "")
+        during = f"{label} ({step})" if step else label
+        if state.get("system_restarted") is False:
+            crash_note = (
+                f"The app stopped unexpectedly during {during} while the system kept running (it was killed, "
+                "crashed, or the user signed out). Run summary reconstructed on next application launch."
+            )
+        else:
+            crash_note = f"System crash detected during {during}. Run summary reconstructed on next application launch."
 
         completed = self.load_json(logs_dir / "engine_meta.json", [])
         tests = [
@@ -597,6 +646,7 @@ class StressOrchestrator:
                 "native_engine_log_file_path": entry.get("native_engine_log_file_path"),
                 "selected_ram_gb": entry.get("selected_ram_gb", 0.0),
                 "selected_vram_gb": entry.get("selected_vram_gb", 0),
+                "selected_routines": entry.get("selected_routines", ""),
             }
             for entry in (completed if isinstance(completed, list) else [])
             if isinstance(entry, dict)
@@ -658,11 +708,24 @@ class StressOrchestrator:
         except OSError:
             pass
 
-    def start_session(self, selections: dict[str, int], settings: dict[str, Any], ram_fill_percent: float = RAM_FILL_PERCENT, ram_safety_margin_gb: float = RAM_SAFETY_MARGIN_GB, target_drive: str = "", gpu_resolution: str = "1280x720", generate_report: bool = True, vram_gb: int = 0) -> None:
+    def start_session(
+        self,
+        selections: dict[str, int],
+        settings: dict[str, Any],
+        ram_fill_percent: float = RAM_FILL_PERCENT,
+        ram_safety_margin_gb: float = RAM_SAFETY_MARGIN_GB,
+        target_drive: str = "",
+        gpu_resolution: str = "1280x720",
+        generate_report: bool = True,
+        vram_gb: int = 0,
+        routines: dict[str, list[RoutineSelection]] | None = None,
+    ) -> None:
+        """`routines` holds, for a CPU or RAM phase, the routines chosen for it and their times (the
+        phase then lasts as long as they add up to); a phase not in it runs the automatic schedule."""
         if self.session_thread and self.session_thread.is_alive():
             raise RuntimeError("A diagnostics session is already running.")
 
-        planned_tests = self._build_plan(selections, ram_fill_percent, ram_safety_margin_gb, target_drive, gpu_resolution, vram_gb)
+        planned_tests = self._build_plan(selections, ram_fill_percent, ram_safety_margin_gb, target_drive, gpu_resolution, vram_gb, routines)
 
         self.configure_telemetry(settings.get("telemetry_mappings"))
         self.configure_thermal_limits(settings)
@@ -782,99 +845,53 @@ class StressOrchestrator:
             self._phase_issues = []  # reset per-test issues — do NOT inherit from prior phases
             self._phase_warnings = []
             self._phase_engine_errors = 0
+            self._phase_failed_steps = set()
             self._phase_max = self._empty_phase_max()
         self._phase_gpu_name = ""
-        self._write_state_file(test.key)
-
+        self._phase_activity = ""
         test_started_at = datetime.now()
-        app_log_path = self.logs_dir / f"{test.key}_stdout.log"
-        native_log_path = self.logs_dir / f"{test.key}_ycruncher.log" if test.key in YCRUNCHER_TEST_KEYS else None
-        commands: list[list[str]] = []
-        processes: list[subprocess.Popen[str]] = []
-        collected_exit_codes: list[int | None] = []
-        app_notes: list[str] = []
-        line_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
-        monitor_done = threading.Event()
+        self._write_state_file(test.key, test_started_at)
+
+        run = PhaseRun(
+            test=test,
+            app_log_path=self.logs_dir / f"{test.key}_stdout.log",
+            native_log_path=self.logs_dir / f"{test.key}_ycruncher.log" if test.key in YCRUNCHER_TEST_KEYS else None,
+        )
+        app_log_path = run.app_log_path
+        native_log_path = run.native_log_path
+        commands = run.commands
+        app_notes = run.notes
         self.engine_monitor_thread = None
         event_watcher: HardwareEventWatcher | None = None
 
         try:
-            commands = self._build_commands(test, str(native_log_path) if native_log_path else "")
+            # A CPU or RAM phase is one or more y-cruncher runs; every other phase one run of its engines.
+            run.steps = self._phase_steps(test)
+            run.by_run = bool(test.routines) or len(run.steps) > 1
             event_watcher = self._start_event_watcher(test, app_notes)
-            processes = self._launch_test_processes(commands)
 
             # Start our background thread to drain logs and write to file
             self.engine_monitor_thread = threading.Thread(
                 target=self._monitor_process_output,
-                args=(processes, app_log_path, test.key, line_queue, monitor_done),
+                args=(run,),
                 name="engine-monitor",
                 daemon=True,
             )
             self.engine_monitor_thread.start()
 
-            phase_seconds = test.duration_minutes * 60
-            launch_time = time.monotonic()
-            deadline = launch_time + phase_seconds
-            grace_seconds = max(
-                ENGINE_EXIT_GRACE_SECONDS.get(Path(command[0]).name.lower(), PROCESS_EXIT_GRACE_SECONDS)
-                for command in commands
-            )
-            grace_deadline = deadline + grace_seconds
-            grace_announced = False
-            exit_checked: set[int] = set()
-
-            while not self.stop_event.is_set():
-                now = time.monotonic()
-                remaining = max(0, int(math.ceil(deadline - now)))
-                upcoming_seconds = sum(t.duration_minutes * 60 for t in self.planned_tests[self.active_phase_index:])
-                finishing = now >= deadline
-                self._emit(
-                    EVENT_PHASE,
-                    phase_index=self.active_phase_index,
-                    total_phases=len(self.planned_tests),
-                    label=test.label,
-                    duration_minutes=test.duration_minutes,
-                    remaining_seconds=remaining,
-                    total_remaining_seconds=remaining + upcoming_seconds,
-                    finishing=finishing,
-                    finishing_remaining_seconds=max(0, int(math.ceil(grace_deadline - now))) if finishing else 0,
-                    tested_hardware=self._tested_hardware(test),
-                )
-
-                # One poll per process per pass, so an engine that exits during the pass is still checked.
-                exit_codes = [process.poll() for process in processes]
-                for process, rc in zip(processes, exit_codes):
-                    if rc is None or process.pid in exit_checked or self.stop_event.is_set():
-                        continue
-                    exit_checked.add(process.pid)
-                    engine = Path(process.args[0]).name if isinstance(process.args, list) else str(process.args)
-                    if rc != 0:
-                        if now >= deadline:
-                            when = f"{int(now - deadline)}s after completing the full {phase_seconds}s test"
-                        else:
-                            when = f"after {int(now - launch_time)}s of the planned {phase_seconds}s test"
-                        self._flag_phase_issue(
-                            f"{test.label}: {engine} exited {when} with code {describe_exit_code(rc)}.",
-                            app_notes,
-                        )
-                    elif deadline - now > PREMATURE_EXIT_TOLERANCE_SECONDS:
-                        ran_for = int(now - launch_time)
-                        self._flag_phase_issue(
-                            f"{test.label}: {engine} exited after {ran_for}s, before the planned {phase_seconds}s test duration.",
-                            app_notes,
-                        )
-
-                if all(rc is not None for rc in exit_codes):
+            # Each run has a window on the phase's clock. A run that starts late is shortened to end
+            # with its window, so the phase ends on time (see planned_run_seconds). After a run that
+            # stopped early (it failed) the following windows move up; after one whose time the
+            # operator set, which is never shortened, they start where it ended.
+            window_start = time.monotonic()
+            for index in range(max(1, len(run.steps))):
+                if self.stop_event.is_set():
                     break
-                if now >= grace_deadline:
-                    break
-                if now >= deadline and not grace_announced:
-                    grace_announced = True
-                    self._emit(
-                        EVENT_STATUS,
-                        message=f"{test.label}: duration reached, finishing (waiting up to {grace_seconds}s for engines to exit)...",
-                    )
-                time.sleep(1)
+                planned = run.steps[index].seconds if run.steps else test.duration_minutes * 60
+                window_end = window_start + planned
+                ended_early = self._run_engines(run, index, window_end, started_at=test_started_at)
+                fixed = bool(run.steps) and run.steps[index].fixed
+                window_start = time.monotonic() if ended_early or fixed else window_end
 
             if event_watcher is not None:
                 self._stop_event_watcher(event_watcher)
@@ -891,9 +908,6 @@ class StressOrchestrator:
                         app_notes,
                     )
                 event_watcher = None
-
-            for process in processes:
-                collected_exit_codes.append(process.poll())
 
             # ---- Determine status from per-test issues ONLY ----
             with self._state_lock:
@@ -915,6 +929,7 @@ class StressOrchestrator:
 
         finally:
             self._stop_active_processes()
+            self._phase_activity = ""
             if event_watcher is not None:
                 self._stop_event_watcher(event_watcher)
             with self._state_lock:
@@ -922,8 +937,8 @@ class StressOrchestrator:
                     app_notes.append(THERMAL_ABORT_MESSAGE)
             if self.engine_monitor_thread is not None:
                 for note in app_notes:
-                    line_queue.put(("note", note))
-                monitor_done.set()
+                    run.lines.put(("note", note, None))
+                run.done.set()
                 self.engine_monitor_thread.join(timeout=MONITOR_DRAIN_SECONDS + 2.0)
             else:
                 self._append_notes_to_log(app_log_path, app_notes)
@@ -944,6 +959,20 @@ class StressOrchestrator:
             self._append_notes_to_log(app_log_path, engine_notes)
             if status == "PASSED":
                 status = "FAILED"
+
+        # Likewise once every engine line has been read: which routines, and which cores, had errors.
+        routine_results = self._routine_results(run)
+        if run.by_run and run.steps_started and not self.manual_abort:
+            result_notes = [f"[APP] {line}" for line in self._routine_result_lines(routine_results)]
+            failed_cores = sorted({label for result in routine_results for label in result["failed_cores"]})
+            if failed_cores:
+                self._flag_phase_issue(
+                    f"{test.label}: errors while a single core was under load, on {', '.join(failed_cores)}.",
+                    result_notes,
+                )
+                if status == "PASSED":
+                    status = "FAILED"
+            self._append_notes_to_log(app_log_path, result_notes)
 
         if test.key in FURMARK_TEST_KEYS and commands:
             furmark_log_path, artifact_lines = self._collect_furmark_log(test.key, test_started_at)
@@ -966,7 +995,7 @@ class StressOrchestrator:
         duration_seconds = (test_finished_at - test_started_at).total_seconds()
 
         # Use the worst real exit code, fall back to -1 for error / 0 for success
-        real_exit_codes = [c for c in collected_exit_codes if c is not None]
+        real_exit_codes = [c for c in run.exit_codes if c is not None]
         if real_exit_codes:
             worst_exit_code = max(real_exit_codes, key=lambda c: abs(c))
         else:
@@ -978,17 +1007,21 @@ class StressOrchestrator:
             phase_max = dict(self._phase_max)
 
         if not commands:
-            engine_name = ""
-        elif len(commands) > 1:
-            engine_name = "Multiple"
+            engine_label = ""
+        elif len({command[0] for command in commands}) > 1:
+            engine_label = "Multiple"
         else:
-            engine_name = commands[0][0]
+            engine_label = commands[0][0]
+        command_line = " | ".join(subprocess.list2cmdline(c) for c in commands[:MAX_COMMANDS_LISTED])
+        if len(commands) > MAX_COMMANDS_LISTED:
+            command_line += f" | ... and {len(commands) - MAX_COMMANDS_LISTED} more runs, listed in the phase log"
+        selected_routines = describe_selection(test.key, test.routines) if test.routines else ""
 
         meta = {
             "test_name": test.label,
             "test_key": test.key,
-            "engine_name": engine_name,
-            "command_line": " | ".join(subprocess.list2cmdline(c) for c in commands),
+            "engine_name": engine_label,
+            "command_line": command_line,
             "started_at": test_started_at.isoformat(),
             "finished_at": test_finished_at.isoformat(),
             "duration_seconds": duration_seconds,
@@ -1001,6 +1034,9 @@ class StressOrchestrator:
             "tested_hardware": dict(self._tested_hardware(test)),
             "phase_issues": phase_issues,
             "phase_warnings": phase_warnings,
+            # CPU and RAM: "" when the automatic schedule ran, else the routines chosen for the phase.
+            "selected_routines": selected_routines,
+            "routine_results": routine_results,
         }
 
         try:
@@ -1023,10 +1059,259 @@ class StressOrchestrator:
             "max_ram_percent": phase_max["ram_load"],
             "selected_ram_gb": meta["selected_ram_gb"],
             "selected_vram_gb": meta["selected_vram_gb"],
+            "selected_routines": selected_routines,
             "key": test.key,
             "label": test.label,
             "duration_minutes": test.duration_minutes
         }
+
+    def _run_engines(self, run: PhaseRun, index: int, window_end: float, started_at: datetime) -> bool:
+        """Start a phase's engines, or run number `index` of a CPU or RAM phase made of several, and
+        watch them until the time is up. Returns True when they stopped well before that."""
+        test = run.test
+        step = run.steps[index] if run.steps else None
+        stepped = run.by_run
+        last = index >= len(run.steps) - 1
+        later_seconds = sum(later.seconds for later in run.steps[index + 1:])
+        source = EngineOutput()
+        native_log = str(run.native_log_path) if run.native_log_path else ""
+        where = test.label
+
+        if step is None:
+            seconds = test.duration_minutes * 60
+        else:
+            step = step.fitted(planned_run_seconds(step, index == 0, window_end - time.monotonic()))
+            seconds = step.seconds
+            self._phase_activity = step.label
+        if step is not None and stepped:
+            where = f"{test.label} - {step.label}"
+            source = EngineOutput(step_index=index, label=step.label, skip_banner=index > 0)
+            # y-cruncher starts its log file afresh on every run: each run writes its own, which is
+            # then added to the phase's engine log.
+            native_log = str(self._step_log_path(run))
+            self._write_state_file(test.key, started_at, step.label)
+
+        commands = self._build_commands(test, native_log, step=step)
+        run.commands.extend(commands)
+        if step is not None and stepped:
+            header = f"Run {index + 1} of {len(run.steps)}: {step.label}, {test_names(step.algorithms)} for {format_seconds(seconds)}"
+            run.lines.put(("note", f"[APP] {header}", None))
+            run.lines.put(("note", f"[APP] $ {subprocess.list2cmdline(commands[0])}", None))
+            self._emit(EVENT_STATUS, message=f"{test.label}: {header[0].lower()}{header[1:]}")
+
+        processes = self._launch_test_processes(commands)
+        run.steps_started = index + 1
+        for process in processes:
+            self._attach_engine_output(run, process, source)
+
+        launch_time = time.monotonic()
+        deadline = launch_time + seconds
+        grace_seconds = max(
+            ENGINE_EXIT_GRACE_SECONDS.get(engine_name(command).lower(), PROCESS_EXIT_GRACE_SECONDS)
+            for command in commands
+        )
+        engine_names = {process.pid: engine_name(command) for process, command in zip(processes, commands)}
+        grace_deadline = deadline + grace_seconds
+        grace_announced = False
+        exit_checked: set[int] = set()
+        exit_codes: list[int | None] = []
+        exit_flagged = False
+        next_update = 0.0
+        clock_set = not stepped
+
+        while not self.stop_event.is_set():
+            now = time.monotonic()
+            if not clock_set and source.testing_since is not None:
+                # The run's time counts from where y-cruncher's own clock started (see YCRUNCHER_TEST_START).
+                clock_set = True
+                waited = max(0.0, source.testing_since - launch_time)
+                deadline += waited
+                grace_deadline += waited
+            if now >= next_update:
+                # Once a second: the dashboard's clocks.
+                next_update = now + 1.0
+                remaining = max(0, int(math.ceil(deadline - now))) + later_seconds
+                upcoming_seconds = sum(t.duration_minutes * 60 for t in self.planned_tests[self.active_phase_index:])
+                finishing = last and now >= deadline
+                self._emit(
+                    EVENT_PHASE,
+                    phase_index=self.active_phase_index,
+                    total_phases=len(self.planned_tests),
+                    label=test.label,
+                    duration_minutes=test.duration_minutes,
+                    remaining_seconds=remaining,
+                    total_remaining_seconds=remaining + upcoming_seconds,
+                    finishing=finishing,
+                    finishing_remaining_seconds=max(0, int(math.ceil(grace_deadline - now))) if finishing else 0,
+                    tested_hardware=self._tested_hardware(test),
+                    activity=self._phase_activity,
+                )
+
+            # One poll per process per pass, so an engine that exits during the pass is still checked.
+            exit_codes = [process.poll() for process in processes]
+            for process, rc in zip(processes, exit_codes):
+                if rc is None or process.pid in exit_checked or self.stop_event.is_set():
+                    continue
+                exit_checked.add(process.pid)
+                engine = engine_names.get(process.pid, "engine")
+                if rc != 0:
+                    if now >= deadline:
+                        when = f"{int(now - deadline)}s after completing the full {seconds}s test"
+                    else:
+                        when = f"after {int(now - launch_time)}s of the planned {seconds}s test"
+                    exit_flagged = True
+                    self._flag_phase_issue(
+                        f"{where}: {engine} exited {when} with code {describe_exit_code(rc)}.",
+                        run.notes,
+                        step=source.step_index,
+                    )
+                elif deadline - now > PREMATURE_EXIT_TOLERANCE_SECONDS:
+                    exit_flagged = True
+                    ran_for = int(now - launch_time)
+                    self._flag_phase_issue(
+                        f"{where}: {engine} exited after {ran_for}s, before the planned {seconds}s test duration.",
+                        run.notes,
+                        step=source.step_index,
+                    )
+
+            if all(rc is not None for rc in exit_codes):
+                break
+            if now >= grace_deadline:
+                break
+            if last and now >= deadline and not grace_announced:
+                grace_announced = True
+                self._emit(
+                    EVENT_STATUS,
+                    message=f"{test.label}: duration reached, finishing (waiting up to {grace_seconds}s for engines to exit)...",
+                )
+            time.sleep(ENGINE_POLL_SECONDS)
+
+        for process in processes:
+            run.exit_codes.append(process.poll())
+        exited = bool(exit_codes) and all(rc is not None for rc in exit_codes)
+        ended_early = exited and deadline - time.monotonic() > PREMATURE_EXIT_TOLERANCE_SECONDS
+        if step is not None and stepped and exited and not exit_flagged and not self.stop_event.is_set():
+            # y-cruncher exited by itself, in time and with code 0: did it finish (see YCRUNCHER_RUN_END)?
+            # Its output has been read to the end once its pipes are closed.
+            output_deadline = time.monotonic() + RUN_OUTPUT_WAIT_SECONDS
+            while run.streams_closed < run.streams_attached and time.monotonic() < output_deadline:
+                time.sleep(0.05)
+            if run.streams_closed >= run.streams_attached and not source.finished:
+                self._flag_phase_issue(
+                    f"{where}: y-cruncher stopped without finishing its test: it crashed or was killed.",
+                    run.notes,
+                    step=source.step_index,
+                )
+        if not last:
+            # Nothing of this run may still load the processor during the next one.
+            self._stop_active_processes()
+        if step is not None and stepped:
+            self._collect_step_log(run, step, index)
+        return ended_early
+
+    def _phase_steps(self, test: TestDefinition) -> list[RoutineStep]:
+        """The y-cruncher runs a CPU or RAM phase is made of; none for the other phases."""
+        if test.key not in ROUTINES:
+            return []
+        if test.key == "ram":
+            # Sized now rather than at Start, from the memory Windows and other programs use at this moment.
+            test.ram_gb = round(ram_test_size_gb(test.ram_fill_percent, test.ram_safety_margin_gb), 1)
+            if test.ram_gb < RAM_TEST_MIN_GB:
+                raise RuntimeError(
+                    f"only {test.ram_gb:g} GB could be tested at {test.ram_fill_percent:g}% with a "
+                    f"{test.ram_safety_margin_gb:g} GB safety margin; too much memory was already in use"
+                )
+            self._emit(
+                EVENT_STATUS,
+                message=f"{test.label}: testing {test.ram_gb:g} GB (fill to {test.ram_fill_percent:g}%, {test.ram_safety_margin_gb:g} GB safety margin)",
+            )
+        # The cores are needed where one is loaded at a time: by chosen single-core routines, and by
+        # the automatic CPU schedule, which cycles the cores when the phase has room for it.
+        per_core = test.key == "cpu" and (
+            not test.routines
+            or any(
+                (routine := find_routine(test.key, selection.key)) is not None and routine.load != ALL_CORES
+                for selection in test.routines
+            )
+        )
+        try:
+            steps = plan_steps(test.key, test.duration_minutes * 60, test.routines, cpu_cores() if per_core else [])
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if test.routines:
+            self._emit(EVENT_STATUS, message=f"{test.label}: chosen routines: {describe_selection(test.key, test.routines)}")
+        return steps
+
+    def _step_log_path(self, run: PhaseRun) -> Path:
+        return self.logs_dir / f"{run.test.key}_ycruncher_run.log"
+
+    def _collect_step_log(self, run: PhaseRun, step: RoutineStep, index: int) -> None:
+        """Add the y-cruncher log of one run to the phase's engine log."""
+        source = self._step_log_path(run)
+        if run.native_log_path is None or not source.exists():
+            return
+        try:
+            text = source.read_text(encoding="utf-8", errors="replace")
+            with open(run.native_log_path, "a", encoding="utf-8") as handle:
+                handle.write(f"===== Run {index + 1} of {len(run.steps)}: {step.label} =====\n{text.strip()}\n\n")
+            source.unlink()
+        except OSError as exc:
+            self._emit(EVENT_STATUS, message=f"Could not collect the y-cruncher log of {step.label}: {exc}")
+
+    def _routine_results(self, run: PhaseRun) -> list[dict[str, Any]]:
+        """How each routine of a CPU or RAM phase went: passed, failed (and on which cores), or cut short."""
+        with self._state_lock:
+            failed_steps = set(self._phase_failed_steps)
+        # The run that was under way when the phase was stopped (abort, thermal limit).
+        interrupted = run.steps_started - 1 if self.stop_event.is_set() else None
+        results: list[dict[str, Any]] = []
+        for index, step in enumerate(run.steps):
+            if not results or results[-1]["routine"] != step.routine:
+                routine = find_routine(run.test.key, step.routine)
+                results.append({
+                    "routine": step.routine,
+                    "title": routine.title if routine else AUTOMATIC_TITLE,
+                    "runs": 0,
+                    "runs_started": 0,
+                    "seconds": 0,
+                    "failed_cores": [],
+                    "failed": False,
+                    "interrupted": False,
+                })
+            result = results[-1]
+            result["runs"] += 1
+            result["seconds"] += step.seconds
+            if index < run.steps_started:
+                result["runs_started"] += 1
+            if index == interrupted:
+                result["interrupted"] = True
+            if index in failed_steps:
+                result["failed"] = True
+                if step.core is not None:
+                    label = step.label.split(": ", 1)[-1].split(", pass")[0]  # "core 3 (CPU 6)"
+                    if label not in result["failed_cores"]:
+                        result["failed_cores"].append(label)
+        for result in results:
+            if result["failed"]:
+                result["status"] = "FAILED"
+            elif result["runs_started"] == 0:
+                result["status"] = "NOT RUN"
+            elif result["runs_started"] < result["runs"] or result["interrupted"]:
+                result["status"] = "STOPPED"
+            else:
+                result["status"] = "PASSED"
+            del result["failed"], result["interrupted"]
+        return results
+
+    @staticmethod
+    def _routine_result_lines(results: list[dict[str, Any]]) -> list[str]:
+        lines = ["Routine results:"]
+        for result in results:
+            text = {"PASSED": "passed", "FAILED": "FAILED", "NOT RUN": "not run", "STOPPED": "stopped before it finished"}[result["status"]]
+            if result["failed_cores"]:
+                text += f" on {', '.join(result['failed_cores'])}"
+            lines.append(f"  {result['title']} ({format_seconds(result['seconds'])}): {text}")
+        return lines
 
     def _tested_hardware(self, test: TestDefinition) -> list[tuple[str, str]]:
         """The processor and/or graphics card a phase runs on, as (role, name) pairs for the dashboard."""
@@ -1093,8 +1378,8 @@ class StressOrchestrator:
         watcher.stop()
         self._event_record_id = watcher.after_record_id
 
-    def _flag_phase_issue(self, message: str, app_notes: list[str]) -> None:
-        self._record_issue(message)
+    def _flag_phase_issue(self, message: str, app_notes: list[str], step: int | None = None) -> None:
+        self._record_issue(message, step=step)
         app_notes.append(f"[APP] {message}")
         self._emit(EVENT_ALERT, message=message)
 
@@ -1106,11 +1391,14 @@ class StressOrchestrator:
         app_notes.append(f"{WARNING_NOTE_PREFIX}{message}")
         self._emit(EVENT_WARNING, message=message)
 
-    def _record_issue(self, message: str, phase: bool = True) -> None:
+    def _record_issue(self, message: str, phase: bool = True, step: int | None = None) -> None:
+        """`step`: the run of a phase made of several that the issue belongs to."""
         with self._state_lock:
             self.issues.append(message)
             if phase:
                 self._phase_issues.append(message)
+            if step is not None:
+                self._phase_failed_steps.add(step)
 
     @staticmethod
     def _append_notes_to_log(log_path: Path, notes: list[str]) -> None:
@@ -1156,78 +1444,91 @@ class StressOrchestrator:
                 self.active_processes.append(process)
         return processes
 
-    def _monitor_process_output(
-        self,
-        processes: list[subprocess.Popen[str]],
-        log_path: Path,
-        test_key: str,
-        line_queue: queue.Queue[tuple[str, str] | None],
-        monitor_done: threading.Event,
-    ) -> None:
-        # One blocking reader per pipe feeds a queue; this thread is the single writer
-        # for the log file, the UI queue and issue flagging.
-        open_streams = 0
-        for process in processes:
-            for stream_name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
-                if stream is None:
-                    continue
-                threading.Thread(
-                    target=self._pump_stream,
-                    args=(stream, stream_name, line_queue),
-                    name=f"engine-{stream_name}-reader",
-                    daemon=True,
-                ).start()
-                open_streams += 1
+    def _attach_engine_output(self, run: PhaseRun, process: subprocess.Popen[str], source: EngineOutput) -> None:
+        """Feed an engine's stdout and stderr to the phase's log writer, one blocking reader per pipe."""
+        for stream_name, stream in (("stdout", process.stdout), ("stderr", process.stderr)):
+            if stream is None:
+                continue
+            run.streams_attached += 1
+            threading.Thread(
+                target=self._pump_stream,
+                args=(stream, stream_name, run.lines, source),
+                name=f"engine-{stream_name}-reader",
+                daemon=True,
+            ).start()
 
-        with open(log_path, "a", encoding="utf-8") as f:
+    def _monitor_process_output(self, run: PhaseRun) -> None:
+        # The pipe readers feed a queue; this thread is the single writer for the log file, the UI
+        # queue and issue flagging. Engines can be attached while it runs (a phase of several runs).
+        test_key = run.test.key
+        with open(run.app_log_path, "a", encoding="utf-8") as f:
             drain_deadline: float | None = None
-            while open_streams > 0 or not monitor_done.is_set():
-                if monitor_done.is_set():
+            while run.streams_closed < run.streams_attached or not run.done.is_set():
+                if run.done.is_set():
                     if drain_deadline is None:
                         drain_deadline = time.monotonic() + MONITOR_DRAIN_SECONDS
                     elif time.monotonic() > drain_deadline:
                         break
                 try:
-                    item = line_queue.get(timeout=0.2)
+                    item = run.lines.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 if item is None:
-                    open_streams -= 1
+                    run.streams_closed += 1
                     continue
                 self._write_monitor_item(item, f, test_key)
 
             while True:
                 try:
-                    item = line_queue.get_nowait()
+                    item = run.lines.get_nowait()
                 except queue.Empty:
                     break
                 if item is not None:
                     self._write_monitor_item(item, f, test_key)
 
-    def _write_monitor_item(self, item: tuple[str, str], f: Any, test_key: str) -> None:
-        stream_name, text = item
+    def _write_monitor_item(self, item: tuple[str, str, EngineOutput | None], f: Any, test_key: str) -> None:
+        stream_name, text, source = item
         if stream_name == "note":
             f.write(text + "\n")
             f.flush()
             return
-        self._handle_engine_line(text.rstrip("\r\n"), f, stream_name, test_key)
+        self._handle_engine_line(text.rstrip("\r\n"), f, stream_name, test_key, source)
 
     @staticmethod
-    def _pump_stream(stream: Any, stream_name: str, line_queue: queue.Queue[tuple[str, str] | None]) -> None:
+    def _pump_stream(
+        stream: Any,
+        stream_name: str,
+        line_queue: queue.Queue[tuple[str, str, EngineOutput | None] | None],
+        source: EngineOutput | None = None,
+    ) -> None:
         try:
             for line in stream:
-                line_queue.put((stream_name, line))
+                line_queue.put((stream_name, line, source))
         except (OSError, ValueError):
             pass
         finally:
+            try:
+                stream.close()  # a phase can start hundreds of engines; do not leave their pipes to the collector
+            except (OSError, ValueError):
+                pass
             line_queue.put(None)
 
-    def _handle_engine_line(self, line: str, f: Any, stream_name: str, test_key: str = "") -> None:
+    def _handle_engine_line(self, line: str, f: Any, stream_name: str, test_key: str = "", source: EngineOutput | None = None) -> None:
         if not line.strip():
             return
 
         full_line = f"{STDERR_PREFIX}{line}" if stream_name == "stderr" else line
         is_error = is_error_line(line, test_key)
+        if source is not None and source.testing_since is None and line.startswith(YCRUNCHER_TEST_START):
+            source.testing_since = time.monotonic()
+        if source is not None and line.startswith(YCRUNCHER_RUN_END):
+            source.finished = True
+        if source is not None and source.skip_banner:
+            # A later run of a phase: what y-cruncher says about the machine is in the log already.
+            if line.startswith(YCRUNCHER_RUN_START):
+                source.skip_banner = False
+            elif not is_error:
+                return
 
         self._emit(EVENT_LOG, message=full_line, is_error=is_error)
         f.write(full_line + "\n")
@@ -1238,9 +1539,12 @@ class StressOrchestrator:
             with self._state_lock:
                 self._phase_engine_errors += 1
                 listed = self._phase_engine_errors <= MAX_ENGINE_ERRORS_LISTED
+                if source is not None and source.step_index is not None:
+                    self._phase_failed_steps.add(source.step_index)
             if listed:
-                self._record_issue(f"Engine output flagged issue: {line}")
-                self._emit(EVENT_ALERT, message=f"Engine output error: {line}")
+                during = f" ({source.label})" if source is not None and source.label else ""
+                self._record_issue(f"Engine output flagged issue{during}: {line}")
+                self._emit(EVENT_ALERT, message=f"Engine output error{during}: {line}")
 
     @staticmethod
     def _empty_phase_max() -> dict[str, float]:
@@ -1410,17 +1714,39 @@ class StressOrchestrator:
         sanitized = sanitized.rstrip(".")
         return sanitized
 
-    def _build_plan(self, selections: dict[str, int], ram_fill_percent: float, ram_safety_margin_gb: float, target_drive: str, gpu_resolution: str, vram_gb: int = 0) -> list[TestDefinition]:
+    def _build_plan(
+        self,
+        selections: dict[str, int],
+        ram_fill_percent: float,
+        ram_safety_margin_gb: float,
+        target_drive: str,
+        gpu_resolution: str,
+        vram_gb: int = 0,
+        routines: dict[str, list[RoutineSelection]] | None = None,
+    ) -> list[TestDefinition]:
         catalog = self._test_catalog()
         plan = []
+        core_count: int | None = None
         for key in ("cpu", "ram", "gpu", "vram", "storage_read", "storage_write", "psu"):
             duration = int(selections.get(key, 0) or 0)
-            if duration > 0:
-                plan.append(TestDefinition(
-                    key=key, label=catalog[key], duration_minutes=duration,
-                    ram_fill_percent=ram_fill_percent, ram_safety_margin_gb=ram_safety_margin_gb,
-                    target_drive=target_drive, gpu_resolution=gpu_resolution, vram_gb=vram_gb,
-                ))
+            if duration <= 0:
+                continue
+            chosen = tuple((routines or {}).get(key) or ()) if key in ROUTINES else ()
+            if chosen:
+                if core_count is None:
+                    core_count = len(cpu_cores())
+                try:
+                    check_selection(key, chosen, core_count)
+                except ValueError as exc:
+                    raise RuntimeError(f"{catalog[key]}: {exc}.") from exc
+                # Chosen routines each have their own time; the phase lasts as long as they add up to.
+                duration = sum(selection.minutes for selection in chosen)
+            plan.append(TestDefinition(
+                key=key, label=catalog[key], duration_minutes=duration,
+                ram_fill_percent=ram_fill_percent, ram_safety_margin_gb=ram_safety_margin_gb,
+                target_drive=target_drive, gpu_resolution=gpu_resolution, vram_gb=vram_gb,
+                routines=chosen,
+            ))
         if not plan:
             raise RuntimeError("Select at least one test with a duration greater than zero.")
         if any(test.key == "ram" for test in plan):
@@ -1446,23 +1772,15 @@ class StressOrchestrator:
             "psu": "PSU / System Stress",
         }
 
-    def _build_commands(self, test: TestDefinition, native_log: str) -> list[list[str]]:
+    def _build_commands(self, test: TestDefinition, native_log: str, step: RoutineStep | None = None) -> list[list[str]]:
+        """The engines of a phase; for a CPU or RAM phase, the y-cruncher run `step` (see _phase_steps)."""
         seconds = test.duration_minutes * 60
-        if test.key == "cpu":
-            return [self._build_ycruncher_command(seconds, native_log, memory_mb=None, algorithms=select_ycruncher_tests("cpu", seconds))]
-        if test.key == "ram":
-            # Sized now rather than at Start, from the memory Windows and other programs use at this moment.
-            test.ram_gb = round(ram_test_size_gb(test.ram_fill_percent, test.ram_safety_margin_gb), 1)
-            if test.ram_gb < RAM_TEST_MIN_GB:
-                raise RuntimeError(
-                    f"only {test.ram_gb:g} GB could be tested at {test.ram_fill_percent:g}% with a "
-                    f"{test.ram_safety_margin_gb:g} GB safety margin; too much memory was already in use"
-                )
-            self._emit(
-                EVENT_STATUS,
-                message=f"{test.label}: testing {test.ram_gb:g} GB (fill to {test.ram_fill_percent:g}%, {test.ram_safety_margin_gb:g} GB safety margin)",
-            )
-            return [self._build_ycruncher_command(seconds, native_log, memory_mb=int(test.ram_gb * 1024), algorithms=select_ycruncher_tests("ram", seconds))]
+        if test.key in ROUTINES:
+            if step is None:
+                # Asked for the phase as a whole: the run that rotates its all-core tests.
+                step = self._phase_steps(test)[-1]
+                step = step.fitted(step.seconds)
+            return [self._build_step_command(test, step, native_log)]
         if test.key == "gpu":
             return [self._build_furmark_command(seconds, test.gpu_resolution, self._furmark_log_suffix(test.key))]
         if test.key == "vram":
@@ -1478,20 +1796,47 @@ class StressOrchestrator:
             ]
         raise RuntimeError(f"Unsupported test: {test.key}")
 
-    def _build_ycruncher_command(self, duration_seconds: int, native_log: str, memory_mb: int | None, algorithms: tuple[str, ...]) -> list[str]:
-        executable = self.engines_root / "y-cruncher" / "y-cruncher.exe"
+    def _ycruncher_executable(self) -> Path:
+        return self.engines_root / "y-cruncher" / "y-cruncher.exe"
+
+    def _build_step_command(self, test: TestDefinition, step: RoutineStep, native_log: str) -> list[str]:
+        """One y-cruncher run of a CPU or RAM phase; `step` is timed already (RoutineStep.fitted)."""
+        if step.cpus:
+            # Loading chosen cores only: the stress command line cannot say that, a configuration file can.
+            config_path = self.logs_dir / f"{test.key}_ycruncher_run.cfg"
+            config_path.write_text(
+                ycruncher_stress_config(step.cpus, step.algorithms, step.seconds_per_test, step.seconds, PER_CORE_MEMORY_BYTES),
+                encoding="utf-8",
+            )
+            return [*self._ycruncher_base_command(native_log), "config", str(config_path)]
+        memory_mb = int(test.ram_gb * 1024) if test.key == "ram" else None
+        return self._build_ycruncher_command(step.seconds, native_log, memory_mb, step.algorithms, step.seconds_per_test)
+
+    def _ycruncher_base_command(self, native_log: str) -> list[str]:
         command = [
-            str(executable),
+            str(self._ycruncher_executable()),
             "skip-warnings",
             "pause:-1",
             "status:none",
         ]
         if native_log:
             command.append(f"logfile:{native_log}")
+        return command
 
-        # -D is per algorithm. Split the phase across all of them so short phases run the whole
-        # schedule instead of spending the entire run in the first test.
-        per_test_seconds = max(1, min(YCRUNCHER_PER_TEST_SECONDS, duration_seconds // max(1, len(algorithms))))
+    def _build_ycruncher_command(
+        self,
+        duration_seconds: int,
+        native_log: str,
+        memory_mb: int | None,
+        algorithms: tuple[str, ...],
+        per_test_seconds: int = 0,
+    ) -> list[str]:
+        command = self._ycruncher_base_command(native_log)
+
+        # -D is per algorithm, -TL bounds the whole run. Split the time across the algorithms so
+        # short phases run the whole schedule instead of spending the entire run in the first test.
+        if per_test_seconds <= 0:
+            per_test_seconds = RoutineStep(AUTOMATIC, "", algorithms, duration_seconds).fitted(duration_seconds).seconds_per_test
         command.extend([
             "stress",
             f"-D:{per_test_seconds}",
@@ -1633,15 +1978,20 @@ class StressOrchestrator:
         except OSError:
             pass
 
-    def _write_state_file(self, current_test: str) -> None:
+    def _write_state_file(self, current_test: str, phase_started_at: datetime | None = None, current_step: str = "") -> None:
         self.save_json(
             self.state_path,
             {
                 "status": "running",
                 "current_test": current_test,
+                # The run a phase of several was in: after a crash it names the routine and the core.
+                "current_step": current_step,
                 "run_id": self.run_id,
                 # Crash recovery lists the Windows events logged after this one.
                 "event_record_id": self._event_record_id,
+                "phase_started_at": phase_started_at.isoformat() if phase_started_at else "",
+                # Tells a Windows restart apart from the app alone going away (see _crash_restarted).
+                "boot_time": read_boot_time(),
             },
         )
 
